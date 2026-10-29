@@ -365,7 +365,30 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     config = SmolVLAConfig.from_hf_policy("lerobot/smolvla_libero")
     if args.pre_gen_pte:
-        ...
+        # TODO: For Boru -> Implement Runtime
+        with RemoteServer(
+                host=SERVER_HOST,
+                port=SERVER_PORT,
+            ) as server:
+                server.accept()
+        
+                select_worker(
+                    server,
+                    worker=WorkerType.ROLLOUT,
+                    name="cpp_rollout",
+                )
+            
+                while True:
+                    try:
+                        inputs = server.recv(...)
+                    except ConnectionError:
+                        break
+                    
+                    
+                    # TODO: Add CPP runtime cmds
+                        
+                    server.send(...)
+        
         return
 
     # Load Policy
@@ -391,6 +414,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     
     # Inference
     # TODO: Implement Runtime
+    with RemoteServer(
+        host=SERVER_HOST,
+        port=SERVER_PORT,
+    ) as server:
+        server.accept()
+
+        select_worker(
+            server,
+            worker=WorkerType.ROLLOUT,
+            name="cpp_rollout",
+        )
+    
+        while True:
+            try:
+                inputs = server.recv(...)
+            except ConnectionError:
+                break
+            
+            
+            # TODO: For Boru -> Add CPP runtime cmds
+                
+            server.send(...)
+    logging.info("Finish runtime")
 
 
 if __name__ == "__main__":
