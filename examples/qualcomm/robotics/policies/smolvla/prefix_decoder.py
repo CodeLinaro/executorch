@@ -169,6 +169,3 @@ class SmolVLAPrefixModel(nn.Module):
             additive_attention_mask,
             position_ids,
         )
-
-
-__all__ = ["SmolVLAPrefixDecoder", "SmolVLAPrefixModel"]

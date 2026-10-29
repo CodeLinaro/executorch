@@ -8,33 +8,46 @@ from pathlib import Path
 import json
 import torch
 import logging
+from tqdm import tqdm
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 from executorch.backends.qualcomm.export_utils import get_backend_type, make_quantizer, QnnConfig
-from executorch.examples.qualcomm.oss_scripts.smolvla.quant_recipe import (
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from transformers import AutoConfig
+from executorch.examples.qualcomm.robotics.scripts.smolvla.quant_recipe import (
     SmolVLAActionExpertQuantRecipe,
     SmolVLAPrefixQuantRecipe,
 )
-from executorch.examples.qualcomm.oss_scripts.smolvla.dataset import (
-    validate_calibration_records,
-)
-from executorch.examples.qualcomm.oss_scripts.smolvla.config import SmolVLAConfig, SmolVLAExpertConfig, VISION_ENCODER_GRAPH_NAME, PREFIX_MODEL_GRAPH_NAME, ACTION_EXPERT_GRAPH_NAME
-from executorch.examples.qualcomm.oss_scripts.smolvla.module.smolvla_flow_matching import SmolVLAFlowMatching
-from executorch.examples.qualcomm.oss_scripts.smolvla.vla_flow_matching_exportable_module import VLAFlowMatchingExportableModule
-from executorch.examples.qualcomm.oss_scripts.smolvla.module.smolvla_flow_matching import SmolVLAInputs
-from executorch.examples.qualcomm.oss_scripts.smolvla.policy import HostPolicy, DevicePolicy
+from executorch.examples.qualcomm.robotics.quantization.ptq import PTQ
+from executorch.examples.qualcomm.robotics.scripts.smolvla.config import SmolVLAConfig, SmolVLAExpertConfig, VISION_ENCODER_GRAPH_NAME, PREFIX_MODEL_GRAPH_NAME, ACTION_EXPERT_GRAPH_NAME
+from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import SmolVLAFlowMatching
+from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import VLAFlowMatchingExportableModule
+from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import SmolVLAInputs
 
+from executorch.examples.qualcomm.robotics.policies.smolvla.vision_encoder import SmolVLMVisionEncoder
+from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import SmolVLAPrefixModel
+from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import SmolVLAActionExpert
+from executorch.examples.qualcomm.robotics.scripts.smolvla.convert_weight import to_action_expert, to_prefix_model, to_vision_encoder
+from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import VLAFlowMatchingExportableModule
+from executorch.examples.qualcomm.robotics.inference.policy_runner import (
+    PolicyRunner,
+)
+from executorch.examples.qualcomm.robotics.remote_inference.server import (
+    RemoteServer,
+)
+from executorch.examples.qualcomm.robotics.remote_inference.worker import (
+    select_worker,
+    WorkerType,
+    WORKER_COMPLETE,
+)
+from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import SmolVLAInputs
+
+SERVER_HOST = "127.0.0.1"
+SERVER_PORT = 5555
 
 def load_module() -> SmolVLAFlowMatching:
-    """Load eager SmolVLA components from the policy checkpoint."""
-    
-
+    """Load SmolVLA from the policy checkpoint."""
     config = SmolVLAConfig()
-    from huggingface_hub import hf_hub_download
-    from safetensors.torch import load_file
-    from transformers import AutoConfig
-    from .convert_weight import to_action_expert, to_prefix_model, to_vision_encoder
-    from .module import SmolVLAActionExpert, SmolVLAPrefixModel, SmolVLMVisionEncoder
-
     policy_config_path = hf_hub_download(config.policy_repo_id, "config.json")
     with open(policy_config_path) as file:
         policy_config = json.load(file)
@@ -68,40 +81,16 @@ def load_module() -> SmolVLAFlowMatching:
     )
 
 
-def _send_request(
-    args: argparse.Namespace,
-    policy: HostPolicy | DevicePolicy,
-    *,
-    output_filename: str,
-    capture_prepared_input: Callable[[SmolVLAInputs], None] | None = None,
-) -> None:
-    from executorch.examples.qualcomm.oss_scripts.smolvla.server import PolicyServer
-
-    PolicyServer(args.server_host, args.server_port).serve_stage(
-        policy,
-        output_filename=output_filename,
-        capture_prepared_input=capture_prepared_input,
-    )
-
-
-def _serve_completion(args: argparse.Namespace) -> None:
-    from executorch.examples.qualcomm.oss_scripts.smolvla.server import PolicyServer
-
-    PolicyServer(args.server_host, args.server_port).serve_completion()
-
-
 def quantize(
     args: argparse.Namespace,
     module: VLAFlowMatchingExportableModule,
-    records: tuple[SmolVLAInputs, ...],
     *,
     soc_model: str,
 ) -> None:
     """Export, calibrate, and convert fixed Prefix and Action Expert modules."""
 
-    # Make quantizers
+    # Step 1. Make quantizers
     from executorch.backends.qualcomm.quantizer.quantizer import (
-        ModuleQConfig,
         QnnQuantizer,
         QuantDtype,
     )
@@ -120,19 +109,61 @@ def quantize(
     )
     # action_expert_quantizer.set_recipe(SmolVLAActionExpertQuantRecipe(True).recipe)
 
-    # Export model
-    module.export()
+    # Step 2. Export model
     logging.info("Exported model")
-    policy = HostPolicy(
-        SmolVLAFlowMatching(
+    module.export()
+    
+    # Step 3. Simulate exported module
+    skip_rollout = False
+    if not skip_rollout:
+        logging.info("Simulate Exported module") 
+        policy = SmolVLAFlowMatching(
             module.exported_modules[VISION_ENCODER_GRAPH_NAME],
             module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
             module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
             num_steps=module.model.num_steps,
         )
-    )
+        policy_runner = PolicyRunner(
+            policy=policy,
+        )
+        with RemoteServer(
+            host=SERVER_HOST,
+            port=SERVER_PORT,
+        ) as server:
+            server.accept()
 
-    # Prepare for quantization
+            select_worker(
+                server,
+                worker=WorkerType.ROLLOUT,
+                name="exported_module_rollout",
+            )
+        
+            while True:
+                try:
+                    inputs = server.recv()
+                except ConnectionError:
+                    break
+                
+                
+                # Check if worker complete
+                if inputs == WORKER_COMPLETE:
+                    server.send(True)
+                    print(
+                        f"[master] Rollout worker completed ",
+                        flush=True,
+                    )
+                    break
+
+                action_chunk = (
+                    policy_runner.predict_action_chunk(
+                        inputs
+                    )
+                )
+                    
+                server.send(action_chunk)
+        logging.info("Finish exported module simulation")
+
+    # Step 4. Prepare for quantization
     prepared_prefix_model = prepare_pt2e(
         module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
         prefix_decoder_quantizer,
@@ -142,23 +173,121 @@ def quantize(
         action_expert_quantizer,
     )
 
-    # Calibrate
-    logging.info("Calibrating Prefix and Action Expert modules with %d records", len(records))
-    policy = HostPolicy(
-        SmolVLAFlowMatching(
-            module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-            prepared_prefix_model,
-            prepared_action_expert,
-            num_steps=module.model.num_steps,
-        )
+    # Step 5. quantize
+    logging.info("Calibrating Prefix and Action Expert module")
+    policy = SmolVLAFlowMatching(
+        module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+        prepared_prefix_model,
+        prepared_action_expert,
+        num_steps=module.model.num_steps,
     )
-    policy.calibrate(records)
-    
+    # Due to the seperate enviroment the client will send the lerobot dataset
+    # and server will recievd it to perferom calibration
+    ptq = PTQ(policy)
+    with RemoteServer(
+        host=SERVER_HOST,
+        port=SERVER_PORT,
+        read_timeout_seconds=3000,
+    ) as server:
+        server.accept()
+        
+        select_worker(
+            server,
+            worker=WorkerType.CALIBRATION,
+        )
+        
+        calibration_description = server.recv()
+        observation_count = calibration_description[
+            "observation_count"
+        ]
+        server.send(True)
+        for observation_index in tqdm(range(
+            observation_count
+        )):
+            inputs = server.recv()
 
-    # Convert to quantized modules
+            # Check if worker complete
+            if inputs == WORKER_COMPLETE:
+                print(
+                    f"[master] Calibration worker completed ",
+                    flush=True,
+                )
+                break
+            
+            policy_inputs = SmolVLAInputs.from_tensor_mapping(inputs)
+            ptq.calibrate(*policy_inputs.as_model_args())
+
+            server.send(True)
+            
+
+            print(
+                f"[quantization] Calibrated "
+                f"observation={observation_index + 1}/"
+                f"{observation_count}",
+                flush=True,
+            )
+        
+        # Check calibration data complete
+        completion = server.recv()
+        if completion != WORKER_COMPLETE:
+            raise RuntimeError(
+                "Expected WORKER_COMPLETE after calibration, "
+                f"got {completion!r}"
+            )
+        server.send(True)
+        print(
+            f"[master] Calibration worker completed "
+            f"observations={observation_count}",
+            flush=True,
+        )
+
+    # Step 6. Convert to quantized modules
     module.exported_modules[PREFIX_MODEL_GRAPH_NAME] = convert_pt2e(prepared_prefix_model)
     module.exported_modules[ACTION_EXPERT_GRAPH_NAME] = convert_pt2e(prepared_action_expert)
 
+    # Step 7. Simultae quantized module
+    logging.info("Simulate quantized module") 
+    policy = SmolVLAFlowMatching(
+        module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+        module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+        module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+        num_steps=module.model.num_steps,
+    )
+    policy_runner = PolicyRunner(
+        policy=policy,
+    )
+    with RemoteServer(
+        host=SERVER_HOST,
+        port=SERVER_PORT,
+    ) as server:
+        server.accept()
+
+        select_worker(
+            server,
+            worker=WorkerType.ROLLOUT,
+            name="qdq_module_rollout",
+        )
+
+        while True:
+            try:
+                inputs = server.recv()
+            except ConnectionError:
+                break
+
+            # Check if worker complete
+            if inputs == WORKER_COMPLETE:
+                server.send(True)
+                print(
+                    f"[master] Rollout worker completed ",
+                    flush=True,
+                )
+                break
+
+            action_chunk = policy_runner.predict_action_chunk(inputs)
+                
+            server.send(action_chunk)
+            
+    logging.info("Finish quantized module simulation") 
 
 def compile(
     module: VLAFlowMatchingExportableModule,
@@ -242,36 +371,7 @@ def compile(
     }
 
 
-def _validate_device_args(args: argparse.Namespace) -> None:
-    missing = [
-        option
-        for option, value in (
-            ("--device", args.device),
-            ("--device-output-dir", args.device_output_dir),
-        )
-        if value is None
-    ]
-    if missing:
-        raise ValueError(f"Device stage requires {', '.join(missing)}")
-
-
-def _require_pte_paths(
-    artifact_dir: Path, config: SmolVLAConfig
-) -> dict[str, Path]:
-    pte_paths = {
-        name: artifact_dir / config.pte_filenames[name] for name in {VISION_ENCODER_GRAPH_NAME, PREFIX_MODEL_GRAPH_NAME, ACTION_EXPERT_GRAPH_NAME}
-    }
-    missing = [path for path in pte_paths.values() if not path.is_file()]
-    if missing:
-        raise FileNotFoundError(
-            "Missing generated SmolVLA PTE artifacts: "
-            + ", ".join(str(path) for path in missing)
-        )
-    return pte_paths
-
-
 def build_parser() -> argparse.ArgumentParser:
-    """Build command syntax without loading checkpoint, QNN, ADB, or LIBERO code."""
     parser = argparse.ArgumentParser(prog="smolvla")
     parser.add_argument("--soc-model", default="SM8850")
     parser.add_argument("--artifact", type=Path, default=Path("smolvla_qnn"))
@@ -298,56 +398,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     config = SmolVLAConfig()
     if args.pre_gen_pte:
-        _validate_device_args(args)
-        _require_pte_paths(args.pre_gen_pte, config)
-        _send_request(
-            args,
-            DevicePolicy(
-                args.pre_gen_pte,
-                QnnConfig(
-                    soc_model=args.soc_model,
-                    build_folder=args.build_folder,
-                    host=args.adb_host,
-                    device=args.device,
-                ),
-                args.device_output_dir,
-                num_steps=config.num_steps,
-            ),
-            output_filename="device.mp4",
-        )
-        _serve_completion(args)
+        ...
         return
 
-    if not args.compile_only:
-        _validate_device_args(args)
-
     module = VLAFlowMatchingExportableModule(load_module())
-    policy = HostPolicy(module)
-    captured: list[SmolVLAInputs] = []
-
-    logging.info("Simulate eager SmolVLA")
-    _send_request(
-        args,
-        policy,
-        output_filename="eager.mp4",
-        capture_prepared_input=captured.append,
-    )
-    records = validate_calibration_records(captured)
-    quantize(args, module, records, soc_model=args.soc_model)
-
-    if args.verbose:
-        quantized_model = SmolVLAFlowMatching(
-            module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-            module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-            module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-            num_steps=module.model.num_steps,
-        )
-        logging.info("Simulate quantized SmolVLA for validation")
-        _send_request(
-            args,
-            HostPolicy(quantized_model),
-            output_filename="qdq.mp4",
-        )
+    quantize(args, module, soc_model=args.soc_model)
 
     compile(
         module,
@@ -359,25 +414,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
 
     if args.compile_only:
-        _serve_completion(args)
         return
-
-    _send_request(
-        args,
-        DevicePolicy(
-            args.artifact,
-            QnnConfig(
-                soc_model=args.soc_model,
-                build_folder=args.build_folder,
-                host=args.adb_host,
-                device=args.device,
-            ),
-            args.device_output_dir,
-            num_steps=module.model.num_steps,
-        ),
-        output_filename="device.mp4",
-    )
-    _serve_completion(args)
+    
+    # TODO: Implement Runtime
 
 
 if __name__ == "__main__":

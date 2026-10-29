@@ -67,6 +67,7 @@ class SmolVLMVisionEncoder(SmolVLMPreTrainedModel):
         self.config = config
         self.img_resized_h = img_resized_h
         self.img_resized_w = img_resized_w
+
         replace_module_with_custom_class(
             self.vision_model,
             target_class=SmolVLMVisionEmbeddings,
@@ -92,9 +93,3 @@ class SmolVLMVisionEncoder(SmolVLMPreTrainedModel):
         image_hidden_states = self.vision_model(pixel_values=pixel_values)
         return self.connector(image_hidden_states.last_hidden_state)
 
-
-__all__ = [
-    "CustomSmolVLMVisionEmbeddings",
-    "CustomSmolVLMVisionTransformer",
-    "SmolVLMVisionEncoder",
-]

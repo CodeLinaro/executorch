@@ -1,20 +1,19 @@
-"""Component ownership and export helpers for the SmolVLA flow-matching model."""
 
-from __future__ import annotations
-
-from typing import Optional
 import torch
 from torch import nn
 
-from executorch.examples.qualcomm.oss_scripts.smolvla.config import (
+from executorch.examples.qualcomm.robotics.scripts.smolvla.config import (
     VISION_ENCODER_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
     ACTION_EXPERT_GRAPH_NAME,
 )
 
+import torch
+from torch import nn
+
 
 class VLAFlowMatchingExportableModule(nn.Module):
-    """Own eager and quantized SmolVLA components and component exports."""
+    """Own eager and quantized components and component exports."""
 
     def __init__(
         self,

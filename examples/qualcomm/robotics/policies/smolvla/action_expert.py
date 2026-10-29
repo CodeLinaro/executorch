@@ -7,9 +7,9 @@
 import math
 
 import torch
-
-from executorch.examples.qualcomm.oss_scripts.smolvla.config import SmolVLAExpertConfig
 from torch import nn
+
+from executorch.examples.qualcomm.robotics.scripts.smolvla.config import SmolVLAExpertConfig
 
 
 def apply_rope(states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
@@ -297,11 +297,3 @@ class SmolVLAActionExpert(nn.Module):
             )
         return self.action_out_proj(self.norm(hidden_states).to(torch.float32))
 
-
-__all__ = [
-    "apply_rope",
-    "ExpertAttention",
-    "ExpertMLP",
-    "ExpertLayer",
-    "SmolVLAActionExpert",
-]

@@ -5,25 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass
-
 import torch
 from torch import nn
-
-
-@dataclass(frozen=True)
-class SmolVLAInputs:
-    """Preprocessed tensors and host-built inputs for one policy request."""
-
-    pixel_values: torch.Tensor
-    image_masks: torch.Tensor
-    language_token_ids: torch.Tensor
-    language_mask: torch.Tensor
-    state: torch.Tensor
-    noise: torch.Tensor
-    self_attention_mask: torch.Tensor
-    cross_attention_mask: torch.Tensor
-    self_position_ids: torch.Tensor
-
+from torch import Tensor
+import torch.nn.functional as F
+from collections.abc import Mapping
+from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import SmolVLAInputs
 
 class SmolVLAFlowMatching(nn.Module):
     def __init__(
@@ -107,5 +94,13 @@ class SmolVLAFlowMatching(nn.Module):
             raise RuntimeError("SmolVLA flow matching returned non-finite actions")
         return actions
 
+    @torch.inference_mode()
+    def predict_action_chunk(
+        self,
+        inputs: Mapping[str, Tensor],
+    ) -> Tensor:
+        prepared_inputs = SmolVLAInputs.from_tensor_mapping(
+            inputs
+        )
 
-__all__ = ["SmolVLAFlowMatching", "SmolVLAInputs"]
+        return self(*prepared_inputs.as_model_args())
