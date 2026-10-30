@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from huggingface_hub import hf_hub_download
+from transformers import AutoConfig
 
 
 # Vision encoder graph name
@@ -17,16 +21,55 @@ ACTION_EXPERT_GRAPH_NAME = "action_expert"
 
 @dataclass(frozen=True)
 class SmolVLAConfig:
-    model_name: str = "smolvla_libero"
-    policy_repo_id: str = "lerobot/smolvla_libero"
+    # Read from the checkpoint config.json by from_hf_policy().
+    policy_repo_id: str
+    policy_config: Mapping[str, Any]
+    image_size: int
+    language_tokens: int
+    state_dim: int
+    chunk_size: int
+    max_action_dim: int
+    action_feature: tuple[int, ...]
+    num_steps: int
+    vlm_model_name: str
+
     num_cameras: int = 2
     image_tokens_per_camera: int = 64
-    language_tokens: int = 48
-    state_dim: int = 32
-    action_horizon: int = 50
-    action_dim: int = 32
     prefix_layers: int = 16
-    num_steps: int = 10
+    camera_keys: tuple[str, ...] = (
+        "observation.images.camera1",
+        "observation.images.camera2",
+    )
+    state_key: str = "observation.state"
+    language_tokens_key: str = "observation.language.tokens"
+    language_mask_key: str = "observation.language.attention_mask"
+
+    @classmethod
+    def from_hf_policy(cls, repo_id: str) -> "SmolVLAConfig":
+        with open(hf_hub_download(repo_id, "config.json")) as file:
+            policy_config = json.load(file)
+        image_width, image_height = policy_config["resize_imgs_with_padding"]
+        if image_width != image_height:
+            raise ValueError(
+                "SmolVLA export expects square resize_imgs_with_padding, "
+                f"got {policy_config['resize_imgs_with_padding']}"
+            )
+        return cls(
+            policy_repo_id=repo_id,
+            policy_config=policy_config,
+            image_size=image_width,
+            language_tokens=policy_config["tokenizer_max_length"],
+            state_dim=policy_config["max_state_dim"],
+            chunk_size=policy_config["chunk_size"],
+            max_action_dim=policy_config["max_action_dim"],
+            action_feature=tuple(policy_config["output_features"]["action"]["shape"]),
+            num_steps=policy_config["num_steps"],
+            vlm_model_name=policy_config["vlm_model_name"],
+        )
+
+    @property
+    def vlm_config(self) -> Any:
+        return AutoConfig.from_pretrained(self.vlm_model_name)
 
     @property
     def prefix_length(self) -> int:
@@ -39,6 +82,13 @@ class SmolVLAConfig:
             PREFIX_MODEL_GRAPH_NAME: "smolvla_prefix_model.pte",
             ACTION_EXPERT_GRAPH_NAME: "smolvla_action_expert.pte",
         }
+
+    def create_action_expert_config(self) -> "SmolVLAExpertConfig":
+        return SmolVLAExpertConfig.from_policy_config(
+            self.policy_config,
+            self.prefix_length,
+            text_config=self.vlm_config.text_config,
+        )
 
     def create_prefix_model_args(self, vlm_config: Any) -> Any:
         from executorch.examples.models.llama.model_args import ModelArgs

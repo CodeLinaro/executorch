@@ -4,13 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass
+
 import torch
 from torch import nn
 from torch import Tensor
 import torch.nn.functional as F
-from collections.abc import Mapping
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import SmolVLAInputs
+from safetensors.torch import load_file
+from huggingface_hub import hf_hub_download
+from executorch.examples.qualcomm.robotics.policies.smolvla.vision_encoder import SmolVLMVisionEncoder
+from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import SmolVLAPrefixModel
+from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import SmolVLAActionExpert
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAConfig
+
 
 class SmolVLAFlowMatching(nn.Module):
     def __init__(
@@ -28,6 +33,47 @@ class SmolVLAFlowMatching(nn.Module):
         self.prefix_model = prefix_model
         self.action_expert = action_expert
         self.num_steps = num_steps
+
+    @classmethod
+    def from_hf_policy(
+        cls,
+        repo_id,
+    ):  
+        # Load weight from huggingface
+        state_dict = load_file(hf_hub_download(repo_id, "model.safetensors"))
+        
+        # Get SmolVLA and VLM config
+        config = SmolVLAConfig.from_hf_policy(repo_id)
+        vlm_config = config.vlm_config
+        
+        # Load vision encoder from huggingface
+        vision_encoder = SmolVLMVisionEncoder.from_hf_policy(
+            vlm_config, 
+            policy_state_dict=state_dict,
+        )
+        vision_encoder.to(torch.float32).eval()
+
+        # Load prefix decoder from huggingface
+        prefix_model = SmolVLAPrefixModel.from_hf_policy(
+            config.create_prefix_model_args(vlm_config),
+            policy_state_dict=state_dict,
+        )
+        prefix_model.to(torch.float32).eval()
+        
+        # Load action expert weight from huggingface
+        action_expert = SmolVLAActionExpert.from_hf_policy(
+            config.create_action_expert_config(),
+            policy_state_dict=state_dict,
+        )
+        action_expert.to(torch.float32).eval()
+        
+        return cls(
+            vision_encoder=vision_encoder,
+            prefix_model=prefix_model,
+            action_expert=action_expert,
+            num_steps=config.num_steps
+        )
+        
 
     def forward(
         self,
@@ -93,14 +139,3 @@ class SmolVLAFlowMatching(nn.Module):
         if not torch.isfinite(actions).all():
             raise RuntimeError("SmolVLA flow matching returned non-finite actions")
         return actions
-
-    @torch.inference_mode()
-    def predict_action_chunk(
-        self,
-        inputs: Mapping[str, Tensor],
-    ) -> Tensor:
-        prepared_inputs = SmolVLAInputs.from_tensor_mapping(
-            inputs
-        )
-
-        return self(*prepared_inputs.as_model_args())

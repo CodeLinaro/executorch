@@ -1,89 +1,55 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Sequence
 from pathlib import Path
 
-
-import json
-import torch
-import logging
 from tqdm import tqdm
-from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
-from executorch.backends.qualcomm.export_utils import get_backend_type, make_quantizer, QnnConfig
-from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file
-from transformers import AutoConfig
-from executorch.examples.qualcomm.robotics.scripts.smolvla.quant_recipe import (
-    SmolVLAActionExpertQuantRecipe,
-    SmolVLAPrefixQuantRecipe,
-)
-from executorch.examples.qualcomm.robotics.quantization.ptq import PTQ
-from executorch.examples.qualcomm.robotics.scripts.smolvla.config import SmolVLAConfig, SmolVLAExpertConfig, VISION_ENCODER_GRAPH_NAME, PREFIX_MODEL_GRAPH_NAME, ACTION_EXPERT_GRAPH_NAME
-from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import SmolVLAFlowMatching
-from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import VLAFlowMatchingExportableModule
-from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import SmolVLAInputs
+from torchao.quantization.pt2e.quantize_pt2e import prepare_pt2e, convert_pt2e 
 
-from executorch.examples.qualcomm.robotics.policies.smolvla.vision_encoder import SmolVLMVisionEncoder
-from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import SmolVLAPrefixModel
-from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import SmolVLAActionExpert
-from executorch.examples.qualcomm.robotics.scripts.smolvla.convert_weight import to_action_expert, to_prefix_model, to_vision_encoder
-from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import VLAFlowMatchingExportableModule
-from executorch.examples.qualcomm.robotics.inference.policy_runner import (
-    PolicyRunner,
+from executorch.backends.qualcomm.export_utils import (
+    QnnConfig,
+    get_backend_type,
+    make_quantizer,
+)
+
+from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import (
+    VLAFlowMatchingExportableModule,
+)
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
+    ACTION_EXPERT_GRAPH_NAME,
+    PREFIX_MODEL_GRAPH_NAME,
+    VISION_ENCODER_GRAPH_NAME,
+    SmolVLAConfig,
+)
+from executorch.examples.qualcomm.robotics.policies.smolvla.policy import (
+    SmolVLAPolicy,
+)
+from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import (
+    SmolVLAFlowMatching,
 )
 from executorch.examples.qualcomm.robotics.remote_inference.server import (
     RemoteServer,
 )
 from executorch.examples.qualcomm.robotics.remote_inference.worker import (
-    select_worker,
-    WorkerType,
     WORKER_COMPLETE,
+    WorkerType,
+    select_worker,
 )
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import SmolVLAInputs
+from executorch.examples.qualcomm.robotics.scripts.smolvla.quant_recipe import (
+    SmolVLAActionExpertQuantRecipe,
+    SmolVLAPrefixQuantRecipe,
+)
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 5555
-
-def load_module() -> SmolVLAFlowMatching:
-    """Load SmolVLA from the policy checkpoint."""
-    config = SmolVLAConfig()
-    policy_config_path = hf_hub_download(config.policy_repo_id, "config.json")
-    with open(policy_config_path) as file:
-        policy_config = json.load(file)
-    state_dict = load_file(hf_hub_download(config.policy_repo_id, "model.safetensors"))
-    vlm_config = AutoConfig.from_pretrained(policy_config["vlm_model_name"])
-
-    vision_encoder = SmolVLMVisionEncoder(vlm_config)
-    prefix_model = SmolVLAPrefixModel(config.create_prefix_model_args(vlm_config))
-    action_expert = SmolVLAActionExpert(
-        SmolVLAExpertConfig.from_policy_config(
-            policy_config,
-            config.prefix_length,
-            text_config=vlm_config.text_config,
-        )
-    )
-    modules = (vision_encoder, prefix_model, action_expert)
-    converted = (
-        to_vision_encoder(state_dict),
-        to_prefix_model(state_dict),
-        to_action_expert(state_dict),
-    )
-    for module, converted_state_dict in zip(modules, converted, strict=True):
-        module.load_state_dict(converted_state_dict, strict=True)
-        module.to(torch.float32).eval()
-
-    return SmolVLAFlowMatching(
-        vision_encoder,
-        prefix_model,
-        action_expert,
-        num_steps=config.num_steps,
-    )
 
 
 def quantize(
     args: argparse.Namespace,
     module: VLAFlowMatchingExportableModule,
+    config: SmolVLAConfig,
     *,
     soc_model: str,
 ) -> None:
@@ -117,14 +83,15 @@ def quantize(
     skip_rollout = False
     if not skip_rollout:
         logging.info("Simulate Exported module") 
-        policy = SmolVLAFlowMatching(
-            module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-            module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-            module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-            num_steps=module.model.num_steps,
-        )
-        policy_runner = PolicyRunner(
-            policy=policy,
+        policy = SmolVLAPolicy(
+            SmolVLAFlowMatching(
+                module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+                module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+                module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+                num_steps=module.model.num_steps,
+            ),
+            config,
+            seed=args.seed,
         )
         with RemoteServer(
             host=SERVER_HOST,
@@ -154,11 +121,7 @@ def quantize(
                     )
                     break
 
-                action_chunk = (
-                    policy_runner.predict_action_chunk(
-                        inputs
-                    )
-                )
+                action_chunk = policy.predict_action_chunk(inputs)
                     
                 server.send(action_chunk)
         logging.info("Finish exported module simulation")
@@ -175,15 +138,18 @@ def quantize(
 
     # Step 5. quantize
     logging.info("Calibrating Prefix and Action Expert module")
-    policy = SmolVLAFlowMatching(
-        module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-        prepared_prefix_model,
-        prepared_action_expert,
-        num_steps=module.model.num_steps,
+    policy = SmolVLAPolicy(
+        SmolVLAFlowMatching(
+            module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+            prepared_prefix_model,
+            prepared_action_expert,
+            num_steps=module.model.num_steps,
+        ),
+        config,
+        seed=args.seed,
     )
     # Due to the seperate enviroment the client will send the lerobot dataset
     # and server will recievd it to perferom calibration
-    ptq = PTQ(policy)
     with RemoteServer(
         host=SERVER_HOST,
         port=SERVER_PORT,
@@ -214,8 +180,7 @@ def quantize(
                 )
                 break
             
-            policy_inputs = SmolVLAInputs.from_tensor_mapping(inputs)
-            ptq.calibrate(*policy_inputs.as_model_args())
+            policy.predict_action_chunk(inputs)
 
             server.send(True)
             
@@ -247,14 +212,15 @@ def quantize(
 
     # Step 7. Simultae quantized module
     logging.info("Simulate quantized module") 
-    policy = SmolVLAFlowMatching(
-        module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-        module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-        module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-        num_steps=module.model.num_steps,
-    )
-    policy_runner = PolicyRunner(
-        policy=policy,
+    policy = SmolVLAPolicy(
+        SmolVLAFlowMatching(
+            module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+            module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+            module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+            num_steps=module.model.num_steps,
+        ),
+        config,
+        seed=args.seed,
     )
     with RemoteServer(
         host=SERVER_HOST,
@@ -283,7 +249,7 @@ def quantize(
                 )
                 break
 
-            action_chunk = policy_runner.predict_action_chunk(inputs)
+            action_chunk = policy.predict_action_chunk(inputs)
                 
             server.send(action_chunk)
             
@@ -382,6 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--online-prepare", action="store_true")
     parser.add_argument("--server-host", default="0.0.0.0")
     parser.add_argument("--server-port", type=int, default=5555)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--adb-host")
     parser.add_argument("--device")
     parser.add_argument("--build-folder", default="build-android")
@@ -396,16 +363,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.compile_only and args.verbose:
         raise RuntimeError("Cannot set both compile_only and verbose")
 
-    config = SmolVLAConfig()
+    config = SmolVLAConfig.from_hf_policy("lerobot/smolvla_libero")
     if args.pre_gen_pte:
         ...
         return
 
-    module = VLAFlowMatchingExportableModule(load_module())
-    quantize(args, module, soc_model=args.soc_model)
+    # Load Policy
+    policy = VLAFlowMatchingExportableModule(
+        SmolVLAFlowMatching.from_hf_policy(config.policy_repo_id)
+    )
+    
+    # Quantize
+    quantize(args, policy, config, soc_model=args.soc_model)
 
+    # Compile
     compile(
-        module,
+        policy,
         config,
         artifact_dir=args.artifact,
         soc_model=args.soc_model,
@@ -416,6 +389,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.compile_only:
         return
     
+    # Inference
     # TODO: Implement Runtime
 
 

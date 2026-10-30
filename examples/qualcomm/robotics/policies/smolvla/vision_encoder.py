@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from collections.abc import Mapping
+
 import torch
 
 from executorch.examples.qualcomm.utils import replace_module_with_custom_class
@@ -75,6 +77,23 @@ class SmolVLMVisionEncoder(SmolVLMPreTrainedModel):
             strict=True,
             extra_custom_kwargs={"config": config.vision_config},
         )
+    
+    @classmethod
+    def from_hf_policy(cls, config: SmolVLMConfig, policy_state_dict: Mapping[str, torch.Tensor]):
+        model = cls(config)
+        
+        # Load vision encoder weight from huggingface
+        vision_policy_prefix = "model.vlm_with_expert.vlm.model."
+        vision_encoder_weight_from_hf =  {
+            key.removeprefix(vision_policy_prefix): value
+            for key, value in policy_state_dict.items()
+            if key.startswith(vision_policy_prefix + "vision_model.")
+            or key.startswith(vision_policy_prefix + "connector.")
+        }
+        model.load_state_dict(
+            vision_encoder_weight_from_hf
+        )
+        return model
 
     def get_example_inputs(self):
         return (

@@ -9,7 +9,8 @@ import math
 import torch
 from torch import nn
 
-from executorch.examples.qualcomm.robotics.scripts.smolvla.config import SmolVLAExpertConfig
+from collections.abc import Mapping
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAExpertConfig
 
 
 def apply_rope(states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
@@ -220,6 +221,26 @@ class SmolVLAActionExpert(nn.Module):
             config.min_period * (config.max_period / config.min_period) ** fraction,
             persistent=False,
         )
+
+    @classmethod
+    def from_hf_policy(cls, config: SmolVLAExpertConfig, policy_state_dict: Mapping[str, torch.Tensor]):
+        model = cls(config)
+        
+        # Load action expert weight from huggingface
+        action_expert_weight_from_hf = {
+            (
+                key.removeprefix("model.")
+                if key.startswith("model.action_")
+                else key.removeprefix("model.vlm_with_expert.lm_expert.")
+            ): value
+            for key, value in policy_state_dict.items()
+            if key.startswith("model.action_")
+            or key.startswith("model.vlm_with_expert.lm_expert.")
+        }
+        model.load_state_dict(
+            action_expert_weight_from_hf
+        )
+        return model
 
     def get_example_inputs(self) -> tuple[torch.Tensor, ...]:
         keys = [

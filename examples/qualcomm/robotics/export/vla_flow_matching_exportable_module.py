@@ -2,7 +2,7 @@
 import torch
 from torch import nn
 
-from executorch.examples.qualcomm.robotics.scripts.smolvla.config import (
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
     VISION_ENCODER_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
     ACTION_EXPERT_GRAPH_NAME,

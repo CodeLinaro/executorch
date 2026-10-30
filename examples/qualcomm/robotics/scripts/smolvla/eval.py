@@ -28,8 +28,6 @@ from __future__ import annotations
 import argparse
 import os
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +36,6 @@ os.environ.setdefault("MUJOCO_GL", "glfw")
 
 import torch
 
-from pathlib import Path
-from torch import Tensor
 from torch.utils.data import DataLoader
 from torch.utils.data import default_collate
 from tqdm import tqdm
@@ -57,9 +53,6 @@ from lerobot.policies.factory import (
     make_pre_post_processors,
 )
 
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import (
-    prepare_smolvla_inputs,
-)
 from executorch.examples.qualcomm.robotics.remote_inference.client import (
     RemoteClient,
 )
@@ -70,6 +63,7 @@ from executorch.examples.qualcomm.robotics.remote_inference.worker import (
 )
 from executorch.examples.qualcomm.robotics.rollout.rollout import (
     SimulationRollout,
+    to_wire,
 )
 from executorch.examples.qualcomm.robotics.transport.frame_socket import (
     ConnectionConfig,
@@ -113,13 +107,6 @@ DEFAULT_CALIBRATION_CONFIG = (
     / "examples"
     / "libero.yaml"
 )
-
-
-PreparePolicyInputs = Callable[
-    [Mapping[str, object]],
-    Mapping[str, Tensor],
-]
-
 
 
 def parse_args() -> argparse.Namespace:
@@ -213,17 +200,17 @@ def parse_args() -> argparse.Namespace:
 
     if args.rollout_task_id < 0:
         parser.error(
-            "--task-id must be nonnegative"
+            "--rollout-task-id must be nonnegative"
         )
 
     if args.rollout_max_steps <= 0:
         parser.error(
-            "--max-steps must be positive"
+            "--rollout-max-steps must be positive"
         )
 
     if args.rollout_video_fps <= 0:
         parser.error(
-            "--video-fps must be positive"
+            "--rollout-video-fps must be positive"
         )
 
     if args.connect_timeout_seconds <= 0:
@@ -244,11 +231,6 @@ def parse_args() -> argparse.Namespace:
     if args.write_timeout_seconds <= 0:
         parser.error(
             "--write-timeout-seconds must be positive"
-        )
-
-    if args.rollout_max_steps <= 0:
-        parser.error(
-            "--max-episodes must be positive"
         )
 
 
@@ -313,70 +295,10 @@ def load_policy_processors(
     )
 
 
-def create_policy_input_preparation(
-    policy_config: PreTrainedConfig,
-    *,
-    seed: int,
-) -> PreparePolicyInputs:
-    """Create a deterministic SmolVLA input preparation callable."""
-
-    chunk_size = policy_config.chunk_size
-    max_action_dimension = (
-        policy_config.max_action_dim
-    )
-
-    if chunk_size <= 0:
-        raise ValueError(
-            f"chunk_size must be positive, got {chunk_size}"
-        )
-
-    if max_action_dimension <= 0:
-        raise ValueError(
-            "max_action_dim must be positive, "
-            f"got {max_action_dimension}"
-        )
-
-    generator = torch.Generator(
-        device="cpu"
-    )
-    generator.manual_seed(seed)
-
-    def prepare_policy_inputs(
-        observation: Mapping[str, object],
-    ) -> Mapping[str, Tensor]:
-        observation_with_noise = dict(
-            observation
-        )
-
-        observation_with_noise["noise"] = (
-            torch.randn(
-                (
-                    1,
-                    chunk_size,
-                    max_action_dimension,
-                ),
-                generator=generator,
-                dtype=torch.float32,
-            )
-        )
-
-        return (
-            prepare_smolvla_inputs(
-                observation_with_noise
-            )
-            .to("cpu")
-            .to_tensor_mapping()
-        )
-
-    return prepare_policy_inputs
-
-
-
 def run_calibration_worker(
     *,
     client: RemoteClient,
     calibration_config: CalibrationConfig,
-    policy_config: PreTrainedConfig,
     policy_preprocessor: Any,
 ) -> None:
     """Send selected observations for remote PTQ calibration."""
@@ -387,12 +309,6 @@ def run_calibration_worker(
         flush=True,
     )
     
-    prepare_policy_inputs = (
-        create_policy_input_preparation(
-            policy_config,
-            seed=calibration_config.seed,
-        )
-    )
     policy_preprocessor.reset()
     
     
@@ -435,12 +351,8 @@ def run_calibration_worker(
         start=1,
     ):  
         
-        model_inputs = dict(
-            prepare_policy_inputs(policy_preprocessor(sample))
-        )
-
         acknowledged = client.exchange(
-            model_inputs
+            to_wire(policy_preprocessor(sample))
         )
 
         if acknowledged is not True:
@@ -505,34 +417,14 @@ def run_rollout_worker(
         )
     )
 
-    # Set prepare policy inptus
-    prepare_policy_inputs = (
-        create_policy_input_preparation(
-            policy_config,
-            seed=args.rollout_episode_seed
-        )
-    )
-
-    # Set predict action chunk
-    def predict_action_chunk(
-        inputs: Mapping[str, Tensor],
-    ) -> object:
-        return client.exchange(
-            dict(inputs)
-        )
-
-    # Create Rollout Simulator
     rollout = SimulationRollout(
         env=env,
         env_preprocessor=env_preprocessor,
         env_postprocessor=env_postprocessor,
-        policy_preprocessor=policy_preprocessor,
-        policy_postprocessor=policy_postprocessor,
-        prepare_policy_inputs=prepare_policy_inputs,
-        predict_action_chunk=predict_action_chunk,
-        action_dimension=(
-            policy_config.action_feature.shape[0]
-        ),
+        preprocessor=policy_preprocessor,
+        postprocessor=policy_postprocessor,
+        client=client,
+        action_dim=policy_config.action_feature.shape[0],
         max_steps=args.rollout_max_steps,
         video_path=video_path,
         video_fps=args.rollout_video_fps,
@@ -559,7 +451,7 @@ def run_rollout_worker(
         f"truncated={result.truncated} "
         f"reached_max_steps="
         f"{result.reached_max_steps} "
-        f"mean_prediction_sec={result.mean_prediction_round_trip_seconds} "
+        f"mean_prediction_sec={result.mean_prediction_seconds} "
         f"video={result.video_path}",
         flush=True,
     )
@@ -640,7 +532,6 @@ def main() -> None:
                     run_calibration_worker(
                         client=client,
                         calibration_config=calibration_config,
-                        policy_config=policy_config,
                         policy_preprocessor=(
                             policy_preprocessor
                         ),

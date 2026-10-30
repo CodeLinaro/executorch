@@ -1,4 +1,4 @@
-MODEL_ID = "lerobot/smolvla_libero"
+
 TYPES = {
     "spatial": "libero_spatial",
     "object": "libero_object",

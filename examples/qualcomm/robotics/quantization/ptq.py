@@ -37,10 +37,8 @@ The caller prepares the model before constructing PTQ:
 The caller is also responsible for converting named policy inputs into the
 positional tensor arguments expected by the prepared policy:
 
-    policy_inputs = SmolVLAInputs.from_tensor_mapping(values)
-
     ptq.calibrate(
-        *policy_inputs.as_model_args()
+        *policy.prepare_model_inputs(values).as_model_args()
     )
 
 After all calibration inputs have been observed, the caller performs
