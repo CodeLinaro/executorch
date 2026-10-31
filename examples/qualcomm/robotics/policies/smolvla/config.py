@@ -17,6 +17,7 @@ VISION_ENCODER_GRAPH_NAME = "vision_encoder"
 PREFIX_MODEL_GRAPH_NAME = "prefix_model"
 # Action expert graph name
 ACTION_EXPERT_GRAPH_NAME = "action_expert"
+MULTI_METHOD_PTE_FILENAME = "smolvla_multi_method.pte"
 
 
 @dataclass(frozen=True)
@@ -73,15 +74,13 @@ class SmolVLAConfig:
 
     @property
     def prefix_length(self) -> int:
-        return self.num_cameras * self.image_tokens_per_camera + self.language_tokens + 1
+        return (
+            self.num_cameras * self.image_tokens_per_camera + self.language_tokens + 1
+        )
 
     @property
-    def pte_filenames(self) -> dict[str, str]:
-        return {
-            VISION_ENCODER_GRAPH_NAME: "smolvla_vision_encoder.pte",
-            PREFIX_MODEL_GRAPH_NAME: "smolvla_prefix_model.pte",
-            ACTION_EXPERT_GRAPH_NAME: "smolvla_action_expert.pte",
-        }
+    def multi_method_pte_filename(self) -> str:
+        return MULTI_METHOD_PTE_FILENAME
 
     def create_action_expert_config(self) -> "SmolVLAExpertConfig":
         return SmolVLAExpertConfig.from_policy_config(
@@ -127,6 +126,7 @@ class SmolVLAExpertConfig:
     self_attn_every_n_layers: int
     min_period: float
     max_period: float
+    enable_masked_softmax: bool
 
     def is_self_attention_layer(self, layer_idx: int) -> bool:
         return layer_idx % self.self_attn_every_n_layers == 0
@@ -167,4 +167,5 @@ class SmolVLAExpertConfig:
             self_attn_every_n_layers=policy_config["self_attn_every_n_layers"],
             min_period=policy_config["min_period"],
             max_period=policy_config["max_period"],
+            enable_masked_softmax=True,
         )

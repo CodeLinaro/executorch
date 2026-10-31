@@ -5,28 +5,27 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+from collections.abc import Mapping
 
 import torch
+from executorch.examples.models.llama.rope import precompute_freqs_cis
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
+    SmolVLAExpertConfig,
+)
 from torch import nn
 
-from collections.abc import Mapping
-from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAExpertConfig
-
-
-def apply_rope(states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+def apply_rope(
+    states: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor
+) -> torch.Tensor:
     dtype = states.dtype
     states = states.to(torch.float32)
-    half_dim = states.shape[-1] // 2
-    exponent = (2.0 / states.shape[-1]) * torch.arange(
-        half_dim, dtype=torch.float32, device=states.device
-    )
-    radians = position_ids[..., None].to(torch.float32) / (10_000**exponent)
-    radians = radians[..., None, :]
-    first, second = states.split(half_dim, dim=-1)
+    freqs_cos = freqs_cos[None, :, None, :]
+    freqs_sin = freqs_sin[None, :, None, :]
+    first, second = states.chunk(2, dim=-1)
     return torch.cat(
         (
-            first * torch.cos(radians) - second * torch.sin(radians),
-            second * torch.cos(radians) + first * torch.sin(radians),
+            first * freqs_cos - second * freqs_sin,
+            second * freqs_cos + first * freqs_sin,
         ),
         dim=-1,
     ).to(dtype)
@@ -38,6 +37,7 @@ class ExpertAttention(nn.Module):
         self.num_heads = config.num_attention_heads
         self.num_key_value_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
+        self.enable_masked_softmax = config.enable_masked_softmax
         kv_input_dim = (
             config.num_key_value_heads * config.head_dim
             if cross_attention
@@ -52,7 +52,6 @@ class ExpertAttention(nn.Module):
         self.o_proj = nn.Linear(
             self.num_heads * config.head_dim, config.hidden_size, bias=False
         )
-        self.padding_mask_value = -255.0
 
     def _attention(
         self,
@@ -72,7 +71,13 @@ class ExpertAttention(nn.Module):
             torch.float32
         ).transpose(1, 2).transpose(2, 3)
         scores *= self.head_dim**-0.5
-        scores = torch.where(mask[:, None, :, :], scores, self.padding_mask_value)
+        if self.enable_masked_softmax:
+            scores_min = torch.amin(scores, dim=-1, keepdim=True)
+            scores = torch.where(mask[:, None, :, :], scores, scores_min - 20)
+        else:
+            scores = torch.where(
+                mask[:, None, :, :], scores, torch.finfo(scores.dtype).min
+            )
         probabilities = torch.softmax(scores, dim=-1).to(value.dtype)
         output = probabilities @ value.permute(0, 2, 1, 3)
         return output.permute(0, 2, 1, 3).reshape(
@@ -85,7 +90,8 @@ class ExpertAttention(nn.Module):
         prefix_key: torch.Tensor,
         prefix_value: torch.Tensor,
         mask: torch.Tensor,
-        position_ids: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
     ) -> torch.Tensor:
         batch_size, suffix_len, _ = hidden_states.shape
         query = self.q_proj(hidden_states).view(
@@ -97,8 +103,8 @@ class ExpertAttention(nn.Module):
         value = self.v_proj(hidden_states).view(
             batch_size, suffix_len, self.num_key_value_heads, self.head_dim
         )
-        query = apply_rope(query, position_ids)
-        key = apply_rope(key, position_ids)
+        query = apply_rope(query, freqs_cos, freqs_sin)
+        key = apply_rope(key, freqs_cos, freqs_sin)
         prefix_key = prefix_key.permute(0, 3, 1, 2).to(key.dtype)
         prefix_value = prefix_value.permute(0, 2, 1, 3).to(value.dtype)
         return self.o_proj(
@@ -116,7 +122,8 @@ class ExpertAttention(nn.Module):
         prefix_key: torch.Tensor,
         prefix_value: torch.Tensor,
         mask: torch.Tensor,
-        position_ids: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
     ) -> torch.Tensor:
         batch_size, suffix_len, _ = hidden_states.shape
         query = self.q_proj(hidden_states).view(
@@ -133,7 +140,7 @@ class ExpertAttention(nn.Module):
             batch_size, prefix_value.shape[1], self.num_key_value_heads, self.head_dim
         )
         return self.o_proj(
-            self._attention(apply_rope(query, position_ids), key, value, mask)
+            self._attention(apply_rope(query, freqs_cos, freqs_sin), key, value, mask)
         )
 
 
@@ -174,16 +181,17 @@ class ExpertLayer(nn.Module):
         prefix_key: torch.Tensor,
         prefix_value: torch.Tensor,
         mask: torch.Tensor,
-        position_ids: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
     ) -> torch.Tensor:
         normalized = self.input_layernorm(hidden_states)
         attention = (
             self.self_attn.cross_attention(
-                normalized, prefix_key, prefix_value, mask, position_ids
+                normalized, prefix_key, prefix_value, mask, freqs_cos, freqs_sin
             )
             if self.cross_attention
             else self.self_attn.self_attention(
-                normalized, prefix_key, prefix_value, mask, position_ids
+                normalized, prefix_key, prefix_value, mask, freqs_cos, freqs_sin
             )
         )
         hidden_states = hidden_states + attention
@@ -221,6 +229,11 @@ class SmolVLAActionExpert(nn.Module):
             config.min_period * (config.max_period / config.min_period) ** fraction,
             persistent=False,
         )
+        freqs_cos, freqs_sin = precompute_freqs_cis(
+            config.head_dim, config.prefix_len + config.suffix_len, 10_000
+        )
+        self.register_buffer("freqs_cos", freqs_cos, persistent=False)
+        self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
     @classmethod
     def from_hf_policy(cls, config: SmolVLAExpertConfig, policy_state_dict: Mapping[str, torch.Tensor]):
@@ -308,13 +321,31 @@ class SmolVLAActionExpert(nn.Module):
         )
         prefix_keys = prefix_caches[: self.config.num_layers]
         prefix_values = prefix_caches[self.config.num_layers :]
+        self_freqs_cos = self.freqs_cos[self_position_ids[0]]
+        self_freqs_sin = self.freqs_sin[self_position_ids[0]]
+        cross_freqs_cos = self.freqs_cos[self.cross_position_ids[0]]
+        cross_freqs_sin = self.freqs_sin[self.cross_position_ids[0]]
         for layer_idx, layer in enumerate(self.layers):
+            freqs_cos, freqs_sin = (
+                (cross_freqs_cos, cross_freqs_sin)
+                if layer.cross_attention
+                else (self_freqs_cos, self_freqs_sin)
+            )
             hidden_states = layer(
                 hidden_states,
                 prefix_keys[layer_idx],
                 prefix_values[layer_idx],
                 cross_attention_mask if layer.cross_attention else self_attention_mask,
-                self.cross_position_ids if layer.cross_attention else self_position_ids,
+                freqs_cos,
+                freqs_sin,
             )
         return self.action_out_proj(self.norm(hidden_states).to(torch.float32))
 
+
+__all__ = [
+    "apply_rope",
+    "ExpertAttention",
+    "ExpertMLP",
+    "ExpertLayer",
+    "SmolVLAActionExpert",
+]

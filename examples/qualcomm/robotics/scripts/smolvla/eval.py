@@ -1,99 +1,66 @@
 #!/usr/bin/env python
 
-"""
-Run the passive SmolVLA rollout and calibration worker.
-
-Terminal A controls which worker Terminal B executes:
-
-- WorkerType.ROLLOUT
-- WorkerType.CALIBRATION
-- WorkerType.SHUTDOWN
-
-Each worker uses a new TCP connection.
-
-The rollout worker runs one closed-loop LIBERO episode and writes an MP4.
-
-The calibration worker:
-
-1. Loads LeRobotDataset.
-2. Filters observations by task_index.
-3. Keeps the first configured number of episodes.
-4. Selects one observation every configured interval within each episode.
-5. Prepares and sends selected observations to Terminal A.
-6. Waits for Terminal A to complete each calibration forward.
-"""
+"""Run passive SmolVLA rollout and calibration workers."""
 
 from __future__ import annotations
 
 import argparse
 import os
 
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 # Must be configured before importing MuJoCo / LIBERO modules.
 os.environ.setdefault("MUJOCO_GL", "glfw")
 
+
 import torch
 
-from torch.utils.data import DataLoader
-from torch.utils.data import default_collate
-from tqdm import tqdm
-
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.datasets.lerobot_dataset import (
-    LeRobotDataset,
-)
-from lerobot.envs.configs import LiberoEnv
-from lerobot.envs.factory import (
-    make_env,
-    make_env_pre_post_processors,
-)
-from lerobot.policies.factory import (
-    make_pre_post_processors,
-)
-
-from executorch.examples.qualcomm.robotics.remote_inference.client import (
-    RemoteClient,
-)
-from executorch.examples.qualcomm.robotics.remote_inference.worker import (
-    WORKER_COMPLETE,
-    WorkerType,
-    receive_worker,
-)
-from executorch.examples.qualcomm.robotics.rollout.rollout import (
-    SimulationRollout,
-    to_wire,
-)
-from executorch.examples.qualcomm.robotics.transport.frame_socket import (
-    ConnectionConfig,
-)
-from executorch.examples.qualcomm.robotics.datasets.libero import (
-    CalibrationDataset,
-)
+from executorch.examples.qualcomm.robotics.datasets.libero import CalibrationDataset
 from executorch.examples.qualcomm.robotics.datasets.utils import (
     CalibrationConfig,
     load_calibration_config,
 )
+from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import (
+    prepare_smolvla_inputs,
+)
+from executorch.examples.qualcomm.robotics.remote_inference.client import RemoteClient
+from executorch.examples.qualcomm.robotics.remote_inference.worker import (
+    receive_worker,
+    WORKER_COMPLETE,
+    WorkerType,
+)
+from executorch.examples.qualcomm.robotics.rollout.rollout import SimulationRollout
+from executorch.examples.qualcomm.robotics.transport.frame_socket import (
+    ConnectionConfig,
+)
+
+from lerobot.configs.policies import PreTrainedConfig
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.envs.configs import LiberoEnv
+from lerobot.envs.factory import make_env, make_env_pre_post_processors
+from lerobot.policies.factory import make_pre_post_processors
+from torch import Tensor
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 DEFAULT_MODEL_ID = "lerobot/smolvla_libero"
 DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 5555
+DEFAULT_CALIBRATION_CONFIG = (
+    Path(__file__).resolve().parents[2] / "datasets" / "examples" / "libero.yaml"
+)
 
 
 OBSERVATION_RENAME_MAP = {
-    "observation.images.image":
-        "observation.images.camera1",
-    "observation.images.image2":
-        "observation.images.camera2",
+    "observation.images.image": "observation.images.camera1",
+    "observation.images.image2": "observation.images.camera2",
 }
 
 
 LIBERO_CAMERA_CONFIG = {
-    "camera_name": (
-        "agentview_image,"
-        "robot0_eye_in_hand_image"
-    ),
+    "camera_name": ("agentview_image," "robot0_eye_in_hand_image"),
     "camera_name_mapping": {
         "agentview_image": "image",
         "robot0_eye_in_hand_image": "image2",
@@ -101,19 +68,16 @@ LIBERO_CAMERA_CONFIG = {
 }
 
 
-DEFAULT_CALIBRATION_CONFIG = (
-    Path(__file__).resolve().parents[2]
-    / "datasets"
-    / "examples"
-    / "libero.yaml"
-)
+PreparePolicyInputs = Callable[
+    [Mapping[str, object]],
+    Mapping[str, Tensor],
+]
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Run a passive SmolVLA rollout and calibration worker "
-            "controlled by Terminal A."
+            "Run a passive SmolVLA rollout worker " "controlled by Terminal A."
         )
     )
 
@@ -121,7 +85,7 @@ def parse_args() -> argparse.Namespace:
         "--model-id",
         default=DEFAULT_MODEL_ID,
     )
-    
+
     # Connection
     parser.add_argument(
         "--host",
@@ -152,7 +116,7 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=3000.0,
     )
-    
+
     # Rollout
     parser.add_argument(
         "--rollout-benchmark",
@@ -189,7 +153,6 @@ def parse_args() -> argparse.Namespace:
         default=Path("outputs"),
     )
 
-    # Calibration Dataset
     parser.add_argument(
         "--calibration-config",
         type=Path,
@@ -199,40 +162,28 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
 
     if args.rollout_task_id < 0:
-        parser.error(
-            "--rollout-task-id must be nonnegative"
-        )
+        parser.error("--task-id must be nonnegative")
 
     if args.rollout_max_steps <= 0:
-        parser.error(
-            "--rollout-max-steps must be positive"
-        )
+        parser.error("--max-steps must be positive")
 
     if args.rollout_video_fps <= 0:
-        parser.error(
-            "--rollout-video-fps must be positive"
-        )
+        parser.error("--video-fps must be positive")
 
     if args.connect_timeout_seconds <= 0:
-        parser.error(
-            "--connect-timeout-seconds must be positive"
-        )
+        parser.error("--connect-timeout-seconds must be positive")
 
     if args.connect_retry_interval_seconds <= 0:
-        parser.error(
-            "--connect-retry-interval-seconds must be positive"
-        )
+        parser.error("--connect-retry-interval-seconds must be positive")
 
     if args.read_timeout_seconds <= 0:
-        parser.error(
-            "--read-timeout-seconds must be positive"
-        )
+        parser.error("--read-timeout-seconds must be positive")
 
     if args.write_timeout_seconds <= 0:
-        parser.error(
-            "--write-timeout-seconds must be positive"
-        )
+        parser.error("--write-timeout-seconds must be positive")
 
+    if args.rollout_max_steps <= 0:
+        parser.error("--max-episodes must be positive")
 
     return args
 
@@ -246,19 +197,11 @@ def create_remote_client(
         ConnectionConfig(
             host=args.host,
             port=args.port,
-            retry_timeout_seconds=(
-                args.connect_timeout_seconds
-            ),
-            retry_interval_seconds=(
-                args.connect_retry_interval_seconds
-            ),
+            retry_timeout_seconds=(args.connect_timeout_seconds),
+            retry_interval_seconds=(args.connect_retry_interval_seconds),
         ),
-        read_timeout_seconds=(
-            args.read_timeout_seconds
-        ),
-        write_timeout_seconds=(
-            args.write_timeout_seconds
-        ),
+        read_timeout_seconds=(args.read_timeout_seconds),
+        write_timeout_seconds=(args.write_timeout_seconds),
     )
 
 
@@ -282,8 +225,7 @@ def load_policy_processors(
                 "device": "cpu",
             },
             "rename_observations_processor": {
-                "rename_map":
-                    OBSERVATION_RENAME_MAP,
+                "rename_map": OBSERVATION_RENAME_MAP,
             },
         },
     )
@@ -295,10 +237,54 @@ def load_policy_processors(
     )
 
 
+def create_policy_input_preparation(
+    policy_config: PreTrainedConfig,
+    *,
+    seed: int,
+) -> PreparePolicyInputs:
+    """Create a deterministic SmolVLA input preparation callable."""
+
+    chunk_size = policy_config.chunk_size
+    max_action_dimension = policy_config.max_action_dim
+
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+
+    if max_action_dimension <= 0:
+        raise ValueError(
+            "max_action_dim must be positive, " f"got {max_action_dimension}"
+        )
+
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(seed)
+
+    def prepare_policy_inputs(
+        observation: Mapping[str, object],
+    ) -> Mapping[str, Tensor]:
+        observation_with_noise = dict(observation)
+
+        observation_with_noise["noise"] = torch.randn(
+            (
+                1,
+                chunk_size,
+                max_action_dimension,
+            ),
+            generator=generator,
+            dtype=torch.float32,
+        )
+
+        return (
+            prepare_smolvla_inputs(observation_with_noise).to("cpu").to_tensor_mapping()
+        )
+
+    return prepare_policy_inputs
+
+
 def run_calibration_worker(
     *,
     client: RemoteClient,
     calibration_config: CalibrationConfig,
+    policy_config: PreTrainedConfig,
     policy_preprocessor: Any,
 ) -> None:
     """Send selected observations for remote PTQ calibration."""
@@ -308,10 +294,13 @@ def run_calibration_worker(
         f"dataset={calibration_config.dataset_id!r}",
         flush=True,
     )
-    
+
+    prepare_policy_inputs = create_policy_input_preparation(
+        policy_config,
+        seed=calibration_config.seed,
+    )
     policy_preprocessor.reset()
-    
-    
+
     dataset = LeRobotDataset(
         calibration_config.dataset_id,
         video_backend="pyav",
@@ -328,19 +317,10 @@ def run_calibration_worker(
         shuffle=False,
         num_workers=0,
     )
-    
-    
-    accepted = client.exchange(
-        {
-            "observation_count": len(
-                calibration_dataset
-            )
-        }
-    )
+
+    accepted = client.exchange({"observation_count": len(calibration_dataset)})
     if accepted is not True:
-        raise RuntimeError(
-            "Terminal A did not accept calibration data"
-        )
+        raise RuntimeError("Terminal A did not accept calibration data")
 
     for idx, sample in enumerate(
         tqdm(
@@ -349,26 +329,23 @@ def run_calibration_worker(
             desc="Calibrate observations",
         ),
         start=1,
-    ):  
-        
-        acknowledged = client.exchange(
-            to_wire(policy_preprocessor(sample))
-        )
+    ):
+
+        model_inputs = dict(prepare_policy_inputs(policy_preprocessor(sample)))
+
+        acknowledged = client.exchange(model_inputs)
 
         if acknowledged is not True:
             raise RuntimeError(
-                "Terminal A did not acknowledge "
-                f"calibration observation "
-                f"{idx}"
+                "Terminal A did not acknowledge " f"calibration observation " f"{idx}"
             )
 
     print(
-        f"[calibration-worker] Completed "
-        f"observations={len(calibration_dataset)}",
+        f"[calibration-worker] Completed " f"observations={len(calibration_dataset)}",
         flush=True,
     )
 
-    return 
+    return
 
 
 def run_rollout_worker(
@@ -381,7 +358,7 @@ def run_rollout_worker(
     name: str = "rollout",
 ) -> None:
     """Run one remote closed-loop rollout."""
-    
+
     # Make Env
     env_cfg = LiberoEnv(
         task=args.rollout_benchmark,
@@ -393,7 +370,7 @@ def run_rollout_worker(
         n_envs=1,
         use_async_envs=False,
     )
-    suite= next(iter(env))
+    suite = next(iter(env))
     task_env = env[suite]
     selected_task_id = next(iter(task_env))
     env = task_env[selected_task_id]
@@ -405,26 +382,46 @@ def run_rollout_worker(
         env_cfg=env_cfg,
         policy_cfg=policy_config,
     )
-    
+
     # Set video output path
-    video_path = (
-        args.rollout_output_directory
-        / (
-            f"{args.rollout_benchmark}_"
-            f"task_{args.rollout_task_id:02d}_"
-            f"seed_{args.rollout_episode_seed:03d}_"
-            f"{name}.mp4"
-        )
+    video_path = args.rollout_output_directory / (
+        f"{args.rollout_benchmark}_"
+        f"task_{args.rollout_task_id:02d}_"
+        f"seed_{args.rollout_episode_seed:03d}_"
+        f"{name}.mp4"
     )
 
+    # Set prepare policy inptus
+    prepare_policy_inputs = create_policy_input_preparation(
+        policy_config, seed=args.rollout_episode_seed
+    )
+
+    task_descriptions = list(env.call("task_description"))
+    if len(task_descriptions) != 1 or not isinstance(task_descriptions[0], str):
+        raise ValueError("Expected one LIBERO task description")
+    instruction = task_descriptions[0]
+
+    # Set predict action chunk
+    def predict_action_chunk(
+        inputs: Mapping[str, Tensor],
+    ) -> object:
+        return client.exchange(
+            {
+                "instruction": instruction,
+                "inputs": dict(inputs),
+            }
+        )
+
+    # Create Rollout Simulator
     rollout = SimulationRollout(
         env=env,
         env_preprocessor=env_preprocessor,
         env_postprocessor=env_postprocessor,
-        preprocessor=policy_preprocessor,
-        postprocessor=policy_postprocessor,
-        client=client,
-        action_dim=policy_config.action_feature.shape[0],
+        policy_preprocessor=policy_preprocessor,
+        policy_postprocessor=policy_postprocessor,
+        prepare_policy_inputs=prepare_policy_inputs,
+        predict_action_chunk=predict_action_chunk,
+        action_dimension=(policy_config.action_feature.shape[0]),
         max_steps=args.rollout_max_steps,
         video_path=video_path,
         video_fps=args.rollout_video_fps,
@@ -437,9 +434,7 @@ def run_rollout_worker(
         flush=True,
     )
 
-    result = rollout.run(
-        seed=args.rollout_episode_seed
-    )
+    result = rollout.run(seed=args.rollout_episode_seed)
 
     print(
         f"[rollout-worker] Completed "
@@ -451,12 +446,12 @@ def run_rollout_worker(
         f"truncated={result.truncated} "
         f"reached_max_steps="
         f"{result.reached_max_steps} "
-        f"mean_prediction_sec={result.mean_prediction_seconds} "
+        f"mean_prediction_sec={result.mean_prediction_round_trip_seconds} "
         f"video={result.video_path}",
         flush=True,
     )
 
-    return 
+    return
 
 
 def main() -> None:
@@ -472,9 +467,7 @@ def main() -> None:
         policy_config,
         policy_preprocessor,
         policy_postprocessor,
-    ) = load_policy_processors(
-        args.model_id
-    )
+    ) = load_policy_processors(args.model_id)
 
     # Listen for works call
     try:
@@ -489,14 +482,11 @@ def main() -> None:
             client = create_remote_client(args)
 
             with client:
-                worker, name = receive_worker(
-                    client
-                )
+                worker, name = receive_worker(client)
 
                 if worker is WorkerType.SHUTDOWN:
                     print(
-                        "[worker] SHUTDOWN requested "
-                        "by Terminal A",
+                        "[worker] SHUTDOWN requested " "by Terminal A",
                         flush=True,
                     )
                     break
@@ -511,9 +501,7 @@ def main() -> None:
                         name=name,
                     )
 
-                    acknowledged = client.exchange(
-                        WORKER_COMPLETE
-                    )
+                    acknowledged = client.exchange(WORKER_COMPLETE)
 
                     if acknowledged is not True:
                         raise RuntimeError(
@@ -524,39 +512,27 @@ def main() -> None:
                     continue
 
                 if worker is WorkerType.CALIBRATION:
-                    calibration_config = (
-                        load_calibration_config(
-                            args.calibration_config
-                        )
+                    calibration_config = load_calibration_config(
+                        args.calibration_config
                     )
                     run_calibration_worker(
                         client=client,
                         calibration_config=calibration_config,
-                        policy_preprocessor=(
-                            policy_preprocessor
-                        ),
+                        policy_config=policy_config,
+                        policy_preprocessor=policy_preprocessor,
                     )
-
-                    acknowledged = client.exchange(
-                        WORKER_COMPLETE
-                    )
-
+                    acknowledged = client.exchange(WORKER_COMPLETE)
                     if acknowledged is not True:
                         raise RuntimeError(
-                            "Terminal A did not acknowledge "
-                            "calibration completion"
+                            "Terminal A did not acknowledge calibration completion"
                         )
-
                     continue
 
-                raise RuntimeError(
-                    f"Unhandled worker type: {worker!r}"
-                )
+                raise RuntimeError(f"Unhandled worker type: {worker!r}")
 
     except Exception as error:
         print(
-            f"[worker] Process failed "
-            f"error={type(error).__name__}: {error}",
+            f"[worker] Process failed " f"error={type(error).__name__}: {error}",
             flush=True,
         )
         raise
@@ -566,4 +542,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    

@@ -6,4 +6,4 @@ max_episodes: 5
 
 observation_interval: 20
 
-seed: 0
+seed: 1234

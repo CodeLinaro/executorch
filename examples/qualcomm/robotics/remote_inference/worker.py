@@ -23,12 +23,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import Enum
 
-from executorch.examples.qualcomm.robotics.remote_inference.client import (
-    RemoteClient,
-)
-from executorch.examples.qualcomm.robotics.remote_inference.server import (
-    RemoteServer,
-)
+from executorch.examples.qualcomm.robotics.remote_inference.client import RemoteClient
+from executorch.examples.qualcomm.robotics.remote_inference.server import RemoteServer
 
 
 WORKER_COMPLETE = "worker_complete"
@@ -66,20 +62,13 @@ def select_worker(
     """
 
     if not isinstance(worker, WorkerType):
-        raise TypeError(
-            "worker must be a WorkerType, "
-            f"got {type(worker)!r}"
-        )
+        raise TypeError("worker must be a WorkerType, " f"got {type(worker)!r}")
 
     if worker is WorkerType.ROLLOUT:
         if not isinstance(name, str) or not name:
-            raise ValueError(
-                "The rollout worker requires a nonempty name"
-            )
+            raise ValueError("The rollout worker requires a nonempty name")
     elif name is not None:
-        raise ValueError(
-            f"The {worker.value!r} worker does not accept a name"
-        )
+        raise ValueError(f"The {worker.value!r} worker does not accept a name")
 
     description: dict[str, object] = {
         "worker": worker.value,
@@ -89,9 +78,7 @@ def select_worker(
         description["name"] = name
 
     print(
-        f"[master] Selecting worker "
-        f"worker={worker.value!r} "
-        f"name={name!r}",
+        f"[master] Selecting worker " f"worker={worker.value!r} " f"name={name!r}",
         flush=True,
     )
 
@@ -106,9 +93,7 @@ def select_worker(
         )
 
     print(
-        f"[master] Worker acknowledged "
-        f"worker={worker.value!r} "
-        f"name={name!r}",
+        f"[master] Worker acknowledged " f"worker={worker.value!r} " f"name={name!r}",
         flush=True,
     )
 
@@ -129,52 +114,38 @@ def receive_worker(
 
     if not isinstance(description, Mapping):
         raise TypeError(
-            "Worker description must be a mapping, "
-            f"got {type(description)!r}"
+            "Worker description must be a mapping, " f"got {type(description)!r}"
         )
 
     worker_value = description.get("worker")
     name = description.get("name")
 
     if not isinstance(worker_value, str):
-        raise TypeError(
-            "Worker description must contain a string 'worker'"
-        )
+        raise TypeError("Worker description must contain a string 'worker'")
 
     try:
         worker = WorkerType(worker_value)
     except ValueError as error:
-        raise ValueError(
-            f"Unsupported worker type: {worker_value!r}"
-        ) from error
+        raise ValueError(f"Unsupported worker type: {worker_value!r}") from error
 
-    unknown_fields = (
-        set(description) - {"worker", "name"}
-    )
+    unknown_fields = set(description) - {"worker", "name"}
 
     if unknown_fields:
         raise ValueError(
-            "Unexpected worker description fields: "
-            f"{sorted(unknown_fields)}"
+            "Unexpected worker description fields: " f"{sorted(unknown_fields)}"
         )
 
     if worker is WorkerType.ROLLOUT:
         if not isinstance(name, str) or not name:
-            raise ValueError(
-                "The rollout worker requires a nonempty name"
-            )
+            raise ValueError("The rollout worker requires a nonempty name")
     else:
         if name is not None:
-            raise ValueError(
-                f"The {worker.value!r} worker does not accept a name"
-            )
+            raise ValueError(f"The {worker.value!r} worker does not accept a name")
 
         name = None
 
     print(
-        f"[worker] Worker selected "
-        f"worker={worker.value!r} "
-        f"name={name!r}",
+        f"[worker] Worker selected " f"worker={worker.value!r} " f"name={name!r}",
         flush=True,
     )
 
