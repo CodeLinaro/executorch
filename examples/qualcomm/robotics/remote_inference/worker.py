@@ -1,10 +1,9 @@
 """
-Worker selection contract shared by Terminal A and Terminal B.
+Worker selection contract shared by e2e-site and eval-site.
 
-Terminal A is the master process. It selects one worker for each TCP
-connection.
+e2e-site is the master process. It selects one worker for each TCP connection.
 
-Terminal B is the passive worker process. It receives the selection,
+eval-site is the passive worker process. It receives the selection,
 acknowledges it, executes the requested work, closes the connection, and then
 waits for another selection.
 
@@ -31,7 +30,7 @@ WORKER_COMPLETE = "worker_complete"
 
 
 class WorkerType(str, Enum):
-    """Work supported by the passive Terminal B process."""
+    """Work supported by the passive eval-site process."""
 
     ROLLOUT = "rollout"
     CALIBRATION = "calibration"
@@ -44,20 +43,20 @@ def select_worker(
     worker: WorkerType,
     name: str | None = None,
 ) -> None:
-    """Select one Terminal B worker from Terminal A.
+    """Select one eval-site worker from e2e-site.
 
     Args:
         server:
             An accepted RemoteServer connection.
 
         worker:
-            The worker Terminal B must execute.
+            The worker eval-site must execute.
 
         name:
             Required for rollout workers. It labels the rollout result and
             output video, for example ``exported`` or ``qdq``.
 
-    This function sends the worker description and blocks until Terminal B
+    This function sends the worker description and blocks until eval-site
     acknowledges it.
     """
 
@@ -88,7 +87,7 @@ def select_worker(
 
     if acknowledged is not True:
         raise RuntimeError(
-            "Terminal B did not acknowledge worker selection: "
+            "eval-site did not acknowledge worker selection: "
             f"worker={worker.value!r}, name={name!r}"
         )
 
@@ -101,7 +100,7 @@ def select_worker(
 def receive_worker(
     client: RemoteClient,
 ) -> tuple[WorkerType, str | None]:
-    """Receive and acknowledge the next worker selected by Terminal A.
+    """Receive and acknowledge the next worker selected by e2e-site.
 
     Returns:
         A tuple containing:

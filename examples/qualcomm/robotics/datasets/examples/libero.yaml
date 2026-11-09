@@ -1,6 +1,9 @@
+# Calibration samples come from the LIBERO training demonstrations in
+# `lerobot/libero`. They have no LIBERO task-type/suite field; select them by
+# dataset-global task IDs. Rollout uses LIBERO benchmark suite-local task IDs.
 dataset_id: lerobot/libero
 
-task_id: 9
+global_task_ids: [9, 17]
 
 max_episodes: 5
 

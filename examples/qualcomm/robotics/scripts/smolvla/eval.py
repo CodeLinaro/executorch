@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import argparse
 import os
-
+import shlex
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 # Must be configured before importing MuJoCo / LIBERO modules.
 os.environ.setdefault("MUJOCO_GL", "glfw")
@@ -31,7 +33,10 @@ from executorch.examples.qualcomm.robotics.remote_inference.worker import (
     WORKER_COMPLETE,
     WorkerType,
 )
-from executorch.examples.qualcomm.robotics.rollout.rollout import SimulationRollout
+from executorch.examples.qualcomm.robotics.rollout.rollout import (
+    EpisodeResult,
+    SimulationRollout,
+)
 from executorch.examples.qualcomm.robotics.transport.frame_socket import (
     ConnectionConfig,
 )
@@ -76,9 +81,7 @@ PreparePolicyInputs = Callable[
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=(
-            "Run a passive SmolVLA rollout worker " "controlled by Terminal A."
-        )
+        description="Run the SmolVLA eval-site rollout worker controlled by e2e-site.",
     )
 
     parser.add_argument(
@@ -120,13 +123,55 @@ def parse_args() -> argparse.Namespace:
     # Rollout
     parser.add_argument(
         "--rollout-benchmark",
+        choices=(
+            "libero_spatial",
+            "libero_object",
+            "libero_goal",
+            "libero_10",
+            "libero_90",
+        ),
         default="libero_10",
+        help="LIBERO suite: libero_spatial, libero_object, libero_goal, libero_10, or libero_90.",
     )
 
     parser.add_argument(
         "--rollout-task-id",
         type=int,
         default=9,
+    )
+    parser.add_argument(
+        "--rollout-case",
+        action="append",
+        metavar="SUITE:TASK_ID",
+        help=(
+            "Run a batch case. Repeat for multiple cases, for example "
+            "--rollout-case libero_10:9 --rollout-case libero_object:3."
+        ),
+    )
+    parser.add_argument(
+        "--rollout-benchmarks",
+        choices=("spatial", "object", "goal", "10", "90"),
+        metavar="SUITE",
+        nargs="+",
+        help=(
+            "Run every task in each LIBERO suite. Use spatial, object, goal, 10, "
+            "or 90; for example --rollout-benchmarks 10 spatial goal."
+        ),
+    )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help=(
+            "Read live rollout commands as 'run SUITE TASK_ID' or 'exit'. "
+            "Only supported by e2e.py --serve-pre-gen-pte."
+        ),
+    )
+    parser.add_argument(
+        "--custom-text-prompt",
+        help=(
+            "Replace the benchmark task instruction sent to the policy during "
+            "rollout. Benchmark success no longer evaluates the overridden task."
+        ),
     )
 
     parser.add_argument(
@@ -152,7 +197,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("outputs"),
     )
-
+    parser.add_argument(
+        "--rollout-summary-path",
+        type=Path,
+        help="YAML file receiving one record for every completed rollout case.",
+    )
     parser.add_argument(
         "--calibration-config",
         type=Path,
@@ -160,48 +209,104 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
-
-    if args.rollout_task_id < 0:
-        parser.error("--task-id must be nonnegative")
-
-    if args.rollout_max_steps <= 0:
-        parser.error("--max-steps must be positive")
-
-    if args.rollout_video_fps <= 0:
-        parser.error("--video-fps must be positive")
-
-    if args.connect_timeout_seconds <= 0:
-        parser.error("--connect-timeout-seconds must be positive")
-
-    if args.connect_retry_interval_seconds <= 0:
-        parser.error("--connect-retry-interval-seconds must be positive")
-
-    if args.read_timeout_seconds <= 0:
-        parser.error("--read-timeout-seconds must be positive")
-
-    if args.write_timeout_seconds <= 0:
-        parser.error("--write-timeout-seconds must be positive")
-
-    if args.rollout_max_steps <= 0:
-        parser.error("--max-episodes must be positive")
-
+    _validate_args(parser, args)
     return args
+
+
+def _validate_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> None:
+    if args.rollout_case is not None and args.interactive:
+        parser.error("--rollout-case cannot be combined with --interactive")
+    if args.rollout_benchmarks is not None and (
+        args.rollout_case is not None or args.interactive
+    ):
+        parser.error(
+            "--rollout-benchmarks cannot be combined with --rollout-case or --interactive"
+        )
+    _validate_custom_prompt(parser, args.custom_text_prompt)
+    _validate_positive_args(
+        parser,
+        (
+            ("--rollout-task-id", args.rollout_task_id, False),
+            ("--rollout-max-steps", args.rollout_max_steps, True),
+            ("--rollout-video-fps", args.rollout_video_fps, True),
+            ("--connect-timeout-seconds", args.connect_timeout_seconds, True),
+            (
+                "--connect-retry-interval-seconds",
+                args.connect_retry_interval_seconds,
+                True,
+            ),
+            ("--read-timeout-seconds", args.read_timeout_seconds, True),
+            ("--write-timeout-seconds", args.write_timeout_seconds, True),
+        ),
+    )
+
+
+def _validate_custom_prompt(
+    parser: argparse.ArgumentParser,
+    prompt: str | None,
+) -> None:
+    if prompt is None:
+        return
+    if not prompt.strip():
+        parser.error("--custom-text-prompt must be nonempty")
+    if len(prompt.encode("utf-8")) > 4096:
+        parser.error(
+            "--custom-text-prompt exceeds the QNN runner limit of 4096 UTF-8 bytes"
+        )
+
+
+def _validate_positive_args(
+    parser: argparse.ArgumentParser,
+    values: tuple[tuple[str, int | float, bool], ...],
+) -> None:
+    for option, value, strictly_positive in values:
+        if value < 0 or strictly_positive and value == 0:
+            parser.error(
+                f"{option} must be {'positive' if strictly_positive else 'nonnegative'}"
+            )
+
+
+def _parse_rollout_case(
+    parser: argparse.ArgumentParser,
+    value: str,
+) -> tuple[str, int]:
+    suite, separator, task_id_text = value.partition(":")
+    if not separator or not suite or not task_id_text:
+        parser.error("--rollout-case must have format SUITE:TASK_ID")
+    valid_suites = {
+        "libero_spatial",
+        "libero_object",
+        "libero_goal",
+        "libero_10",
+        "libero_90",
+    }
+    if suite not in valid_suites:
+        parser.error(f"Unsupported LIBERO suite in --rollout-case: {suite!r}")
+    try:
+        task_id = int(task_id_text)
+    except ValueError:
+        parser.error("--rollout-case TASK_ID must be an integer")
+    if task_id < 0:
+        parser.error("--rollout-case TASK_ID must be nonnegative")
+    return suite, task_id
 
 
 def create_remote_client(
     args: argparse.Namespace,
 ) -> RemoteClient:
     """Create one connection for one worker execution."""
-
     return RemoteClient(
         ConnectionConfig(
             host=args.host,
             port=args.port,
-            retry_timeout_seconds=(args.connect_timeout_seconds),
-            retry_interval_seconds=(args.connect_retry_interval_seconds),
+            retry_timeout_seconds=args.connect_timeout_seconds,
+            retry_interval_seconds=args.connect_retry_interval_seconds,
         ),
-        read_timeout_seconds=(args.read_timeout_seconds),
-        write_timeout_seconds=(args.write_timeout_seconds),
+        read_timeout_seconds=args.read_timeout_seconds,
+        write_timeout_seconds=args.write_timeout_seconds,
     )
 
 
@@ -307,7 +412,7 @@ def run_calibration_worker(
     )
     calibration_dataset = CalibrationDataset(
         dataset,
-        task_id=calibration_config.task_id,
+        global_task_ids=calibration_config.global_task_ids,
         max_episodes=calibration_config.max_episodes,
         observation_interval=calibration_config.observation_interval,
     )
@@ -320,7 +425,7 @@ def run_calibration_worker(
 
     accepted = client.exchange({"observation_count": len(calibration_dataset)})
     if accepted is not True:
-        raise RuntimeError("Terminal A did not accept calibration data")
+        raise RuntimeError("e2e-site did not accept calibration data")
 
     for idx, sample in enumerate(
         tqdm(
@@ -337,7 +442,7 @@ def run_calibration_worker(
 
         if acknowledged is not True:
             raise RuntimeError(
-                "Terminal A did not acknowledge " f"calibration observation " f"{idx}"
+                "e2e-site did not acknowledge " f"calibration observation " f"{idx}"
             )
 
     print(
@@ -348,6 +453,110 @@ def run_calibration_worker(
     return
 
 
+_ROLL_OUT_SUITES = {
+    "spatial": ("libero_spatial", 10),
+    "object": ("libero_object", 10),
+    "goal": ("libero_goal", 10),
+    "10": ("libero_10", 10),
+    "90": ("libero_90", 90),
+}
+
+
+def _rollout_cases(args: argparse.Namespace) -> list[str]:
+    if args.rollout_benchmarks is not None:
+        return [
+            f"{suite}:{task_id}"
+            for benchmark in args.rollout_benchmarks
+            for suite, task_count in (_ROLL_OUT_SUITES[benchmark],)
+            for task_id in range(task_count)
+        ]
+    return args.rollout_case or [f"{args.rollout_benchmark}:{args.rollout_task_id}"]
+
+
+def _run_rollout_cases(
+    *,
+    client: RemoteClient,
+    args: argparse.Namespace,
+    policy_config: PreTrainedConfig,
+    policy_preprocessor: Any,
+    policy_postprocessor: Any,
+    name: str,
+    records: list[dict[str, object]],
+) -> None:
+    rollout_cases = _rollout_cases(args)
+    for index, rollout_case in enumerate(rollout_cases, start=1):
+        args.rollout_benchmark, args.rollout_task_id = _parse_rollout_case(
+            argparse.ArgumentParser(add_help=False), rollout_case
+        )
+        result = run_rollout_worker(
+            client=client,
+            args=args,
+            policy_config=policy_config,
+            policy_preprocessor=policy_preprocessor,
+            policy_postprocessor=policy_postprocessor,
+            name=f"{name}_{index:02d}",
+        )
+        _record_rollout(records, args=args, graph=name, result=result)
+
+
+def _run_interactive_rollouts(
+    *,
+    client: RemoteClient,
+    args: argparse.Namespace,
+    policy_config: PreTrainedConfig,
+    policy_preprocessor: Any,
+    policy_postprocessor: Any,
+    name: str,
+    records: list[dict[str, object]],
+) -> None:
+    print("[live] Enter 'run SUITE TASK_ID [PROMPT]' or 'exit'.", flush=True)
+    case_index = 0
+    while True:
+        try:
+            command = input("smolvla> ").strip()
+        except EOFError:
+            command = "exit"
+        if command == "exit":
+            return
+        try:
+            fields = shlex.split(command)
+        except ValueError as error:
+            print(f"[live] Invalid command: {error}", flush=True)
+            continue
+        if len(fields) < 3 or fields[0] != "run":
+            print("[live] Expected 'run SUITE TASK_ID [PROMPT]' or 'exit'.", flush=True)
+            continue
+        try:
+            args.rollout_benchmark, args.rollout_task_id = _parse_rollout_case(
+                argparse.ArgumentParser(add_help=False), f"{fields[1]}:{fields[2]}"
+            )
+            command_prompt = " ".join(fields[3:]) or args.custom_text_prompt
+            _validate_custom_prompt(
+                argparse.ArgumentParser(add_help=False), command_prompt
+            )
+        except SystemExit:
+            print("[live] Invalid rollout case or prompt.", flush=True)
+            continue
+        original_prompt = args.custom_text_prompt
+        args.custom_text_prompt = command_prompt
+        case_index += 1
+        try:
+            result = run_rollout_worker(
+                client=client,
+                args=args,
+                policy_config=policy_config,
+                policy_preprocessor=policy_preprocessor,
+                policy_postprocessor=policy_postprocessor,
+                name=f"{name}_{case_index:02d}",
+            )
+        except ValueError as error:
+            print(f"[live] Invalid rollout case: {error}", flush=True)
+            continue
+        finally:
+            args.custom_text_prompt = original_prompt
+        _record_rollout(records, args=args, graph=name, result=result)
+
+
 def run_rollout_worker(
     *,
     client: RemoteClient,
@@ -356,63 +565,41 @@ def run_rollout_worker(
     policy_preprocessor: Any,
     policy_postprocessor: Any,
     name: str = "rollout",
-) -> None:
+) -> EpisodeResult:
     """Run one remote closed-loop rollout."""
-
-    # Make Env
     env_cfg = LiberoEnv(
         task=args.rollout_benchmark,
         task_ids=[args.rollout_task_id],
         **LIBERO_CAMERA_CONFIG,
     )
-    env = make_env(
-        env_cfg,
-        n_envs=1,
-        use_async_envs=False,
-    )
+    env = make_env(env_cfg, n_envs=1, use_async_envs=False)
     suite = next(iter(env))
-    task_env = env[suite]
-    selected_task_id = next(iter(task_env))
-    env = task_env[selected_task_id]
-
-    (
-        env_preprocessor,
-        env_postprocessor,
-    ) = make_env_pre_post_processors(
+    env = env[suite][next(iter(env[suite]))]
+    env_preprocessor, env_postprocessor = make_env_pre_post_processors(
         env_cfg=env_cfg,
         policy_cfg=policy_config,
     )
-
-    # Set video output path
     video_path = args.rollout_output_directory / (
-        f"{args.rollout_benchmark}_"
-        f"task_{args.rollout_task_id:02d}_"
-        f"seed_{args.rollout_episode_seed:03d}_"
-        f"{name}.mp4"
+        f"{args.rollout_benchmark}_task_{args.rollout_task_id:02d}_"
+        f"seed_{args.rollout_episode_seed:03d}_{name}.mp4"
     )
-
-    # Set prepare policy inptus
     prepare_policy_inputs = create_policy_input_preparation(
         policy_config, seed=args.rollout_episode_seed
     )
-
     task_descriptions = list(env.call("task_description"))
     if len(task_descriptions) != 1 or not isinstance(task_descriptions[0], str):
         raise ValueError("Expected one LIBERO task description")
-    instruction = task_descriptions[0]
-
-    # Set predict action chunk
-    def predict_action_chunk(
-        inputs: Mapping[str, Tensor],
-    ) -> object:
-        return client.exchange(
-            {
-                "instruction": instruction,
-                "inputs": dict(inputs),
-            }
+    instruction = args.custom_text_prompt or task_descriptions[0]
+    if args.custom_text_prompt is not None:
+        print(
+            "[rollout-worker] Custom text prompt enabled; inspect the rollout "
+            "video manually and set --rollout-max-steps high enough.",
+            flush=True,
         )
 
-    # Create Rollout Simulator
+    def predict_action_chunk(inputs: Mapping[str, Tensor]) -> object:
+        return client.exchange({"instruction": instruction, "inputs": dict(inputs)})
+
     rollout = SimulationRollout(
         env=env,
         env_preprocessor=env_preprocessor,
@@ -421,96 +608,121 @@ def run_rollout_worker(
         policy_postprocessor=policy_postprocessor,
         prepare_policy_inputs=prepare_policy_inputs,
         predict_action_chunk=predict_action_chunk,
-        action_dimension=(policy_config.action_feature.shape[0]),
+        action_dimension=policy_config.action_feature.shape[0],
         max_steps=args.rollout_max_steps,
         video_path=video_path,
         video_fps=args.rollout_video_fps,
+        task_override=args.custom_text_prompt,
     )
-
-    print(
-        f"[rollout-worker] Starting "
-        f"name={name!r} "
-        f"seed={args.rollout_episode_seed}",
-        flush=True,
-    )
-
     result = rollout.run(seed=args.rollout_episode_seed)
+    return result
 
-    print(
-        f"[rollout-worker] Completed "
-        f"name={name!r} "
-        f"success={result.success} "
-        f"steps={result.steps} "
-        f"num_plans={result.num_plans} "
-        f"terminated={result.terminated} "
-        f"truncated={result.truncated} "
-        f"reached_max_steps="
-        f"{result.reached_max_steps} "
-        f"mean_prediction_sec={result.mean_prediction_round_trip_seconds} "
-        f"video={result.video_path}",
-        flush=True,
+
+def _record_rollout(
+    records: list[dict[str, object]],
+    *,
+    args: argparse.Namespace,
+    graph: str,
+    result: EpisodeResult,
+) -> None:
+    record = {
+        "graph": graph,
+        "benchmark": args.rollout_benchmark,
+        "task_id": args.rollout_task_id,
+        "replan_count": result.num_plans,
+        "mean_prediction_seconds": result.mean_prediction_round_trip_seconds,
+        "success": result.success,
+        "video_path": str(result.video_path) if result.video_path else None,
+    }
+    records.append(record)
+    print(f"[eval-site] Rollout summary {record}", flush=True)
+
+
+def _write_rollout_summary(path: Path, records: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as file:
+        yaml.safe_dump({"rollouts": records}, file, sort_keys=False)
+
+
+def _run_selected_rollout(
+    *,
+    client: RemoteClient,
+    args: argparse.Namespace,
+    policy_config: PreTrainedConfig,
+    policy_preprocessor: Any,
+    policy_postprocessor: Any,
+    name: str,
+    records: list[dict[str, object]],
+) -> None:
+    if args.interactive:
+        if name != "qnn_live_session":
+            raise RuntimeError("--interactive requires e2e.py --serve-pre-gen-pte")
+        _run_interactive_rollouts(
+            client=client,
+            args=args,
+            policy_config=policy_config,
+            policy_preprocessor=policy_preprocessor,
+            policy_postprocessor=policy_postprocessor,
+            name=name,
+            records=records,
+        )
+        return
+    _run_rollout_cases(
+        client=client,
+        args=args,
+        policy_config=policy_config,
+        policy_preprocessor=policy_preprocessor,
+        policy_postprocessor=policy_postprocessor,
+        name=name,
+        records=records,
     )
-
-    return
 
 
 def main() -> None:
     args = parse_args()
-
-    args.rollout_output_directory.mkdir(
-        parents=True,
-        exist_ok=True,
+    args.rollout_output_directory.mkdir(parents=True, exist_ok=True)
+    summary_path = args.rollout_summary_path or (
+        args.rollout_output_directory / "rollout_summary.yaml"
     )
-
-    # Load policy processors
-    (
-        policy_config,
-        policy_preprocessor,
-        policy_postprocessor,
-    ) = load_policy_processors(args.model_id)
-
-    # Listen for works call
+    records: list[dict[str, object]] = []
+    policy_config, policy_preprocessor, policy_postprocessor = load_policy_processors(
+        args.model_id
+    )
     try:
         while True:
             print(
-                f"[worker] Waiting for Terminal A "
-                f"host={args.host} "
-                f"port={args.port}",
+                f"[eval-site] Waiting for e2e-site host={args.host} port={args.port}",
                 flush=True,
             )
-
             client = create_remote_client(args)
-
             with client:
                 worker, name = receive_worker(client)
-
                 if worker is WorkerType.SHUTDOWN:
-                    print(
-                        "[worker] SHUTDOWN requested " "by Terminal A",
-                        flush=True,
-                    )
+                    print("[eval-site] SHUTDOWN requested by e2e-site", flush=True)
                     break
-
                 if worker is WorkerType.ROLLOUT:
-                    run_rollout_worker(
-                        client=client,
-                        args=args,
-                        policy_config=policy_config,
-                        policy_preprocessor=policy_preprocessor,
-                        policy_postprocessor=policy_postprocessor,
-                        name=name,
-                    )
-
+                    try:
+                        _run_selected_rollout(
+                            client=client,
+                            args=args,
+                            policy_config=policy_config,
+                            policy_preprocessor=policy_preprocessor,
+                            policy_postprocessor=policy_postprocessor,
+                            name=name,
+                            records=records,
+                        )
+                    except KeyboardInterrupt:
+                        print(
+                            "[eval-site] Live session interrupted; closing runner.",
+                            flush=True,
+                        )
                     acknowledged = client.exchange(WORKER_COMPLETE)
-
                     if acknowledged is not True:
                         raise RuntimeError(
-                            "Terminal A did not acknowledge "
+                            "e2e-site did not acknowledge "
                             f"rollout completion name={name!r}"
                         )
-
                     continue
-
                 if worker is WorkerType.CALIBRATION:
                     calibration_config = load_calibration_config(
                         args.calibration_config
@@ -524,20 +736,13 @@ def main() -> None:
                     acknowledged = client.exchange(WORKER_COMPLETE)
                     if acknowledged is not True:
                         raise RuntimeError(
-                            "Terminal A did not acknowledge calibration completion"
+                            "e2e-site did not acknowledge calibration completion"
                         )
                     continue
-
                 raise RuntimeError(f"Unhandled worker type: {worker!r}")
-
-    except Exception as error:
-        print(
-            f"[worker] Process failed " f"error={type(error).__name__}: {error}",
-            flush=True,
-        )
-        raise
-
-    print("[worker] Process completed ", flush=True)
+    finally:
+        _write_rollout_summary(summary_path, records)
+        print(f"[eval-site] Wrote rollout summary path={summary_path}", flush=True)
 
 
 if __name__ == "__main__":

@@ -93,47 +93,53 @@ class PersistentRunnerPolicy:
     def start(self) -> None:
         if self._socket is not None:
             return
-        from executorch.backends.qualcomm.export_utils import SimpleADB
+        try:
+            from executorch.backends.qualcomm.export_utils import SimpleADB
 
-        workspace = "/data/local/tmp/smolvla_persistent_runner"
-        adb = SimpleADB(
-            qnn_config=self._qnn_config,
-            pte_path=str(self._pte_path),
-            runner=os.path.relpath(self._runner_path, self._qnn_config.build_folder),
-            workspace=workspace,
-        )
-        adb.push(files=[str(self._tokenizer_path)])
-        subprocess.run(
-            self._adb_command(
-                "forward", f"tcp:{self._host_port}", f"tcp:{self._device_port}"
-            ),
-            check=True,
-        )
-        runner_name = self._runner_path.name
-        tokenizer_name = self._tokenizer_path.resolve().name
-        noise_args = ""
-        if self.device_noise:
-            noise_args = f" --device_noise --noise_seed {self._noise_seed}"
-            if self._fixed_noise:
-                noise_args += " --fixed_noise"
-        command = (
-            f"cd {workspace} && chmod +x {runner_name} && "
-            "export LD_LIBRARY_PATH=. && export ADSP_LIBRARY_PATH=. && "
-            f"./{runner_name} --model_path {self._pte_path.name} "
-            f"--tokenizer_path {tokenizer_name} "
-            f"--listen_port {self._device_port} "
-            f"--idle_timeout_seconds {self._idle_timeout_seconds}{noise_args} "
-            "> persistent_runner.log 2>&1 & "
-            "runner_pid=$!; echo $runner_pid > persistent_runner.pid; wait $runner_pid"
-        )
-        self._process = subprocess.Popen(
-            self._adb_command("shell", command),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self._connect(60)
-        self._socket.close()
-        self._socket = None
+            workspace = "/data/local/tmp/smolvla_persistent_runner"
+            adb = SimpleADB(
+                qnn_config=self._qnn_config,
+                pte_path=str(self._pte_path),
+                runner=os.path.relpath(
+                    self._runner_path, self._qnn_config.build_folder
+                ),
+                workspace=workspace,
+            )
+            adb.push(files=[str(self._tokenizer_path)])
+            subprocess.run(
+                self._adb_command(
+                    "forward", f"tcp:{self._host_port}", f"tcp:{self._device_port}"
+                ),
+                check=True,
+            )
+            runner_name = self._runner_path.name
+            tokenizer_name = self._tokenizer_path.resolve().name
+            noise_args = ""
+            if self.device_noise:
+                noise_args = f" --device_noise --noise_seed {self._noise_seed}"
+                if self._fixed_noise:
+                    noise_args += " --fixed_noise"
+            command = (
+                f"cd {workspace} && chmod +x {runner_name} && "
+                "export LD_LIBRARY_PATH=. && export ADSP_LIBRARY_PATH=. && "
+                f"./{runner_name} --model_path {self._pte_path.name} "
+                f"--tokenizer_path {tokenizer_name} "
+                f"--listen_port {self._device_port} "
+                f"--idle_timeout_seconds {self._idle_timeout_seconds}{noise_args} "
+                "> persistent_runner.log 2>&1 & "
+                "runner_pid=$!; echo $runner_pid > persistent_runner.pid; wait $runner_pid"
+            )
+            self._process = subprocess.Popen(
+                self._adb_command("shell", command),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._connect(60)
+            self._socket.close()
+            self._socket = None
+        except BaseException:
+            self.close()
+            raise
         if self.device_noise:
             logging.info(
                 "Persistent SmolVLA runner ready with device-native noise stream "

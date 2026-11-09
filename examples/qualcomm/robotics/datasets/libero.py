@@ -18,172 +18,69 @@ CAMERA_KW = {
     },
 }
 
-from tqdm import tqdm
-from torch.utils.data import Dataset
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping, Sequence
+
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-
-# pip install num2words
-# Swap this import per-policy
-
+from torch.utils.data import Dataset
+from tqdm import tqdm
 
 
 def select_obs_indices(
     dataset: LeRobotDataset,
     *,
-    task_id: int,
+    global_task_ids: Sequence[int],
     max_episodes: int,
     observation_interval: int,
-) -> list:
-    """
-    Select calibration observation indices from a task.
-
-    Dataset hierarchy:
-
-        Dataset
-        └── Task
-            └── Episode
-                └── Observation
-
-    Selection procedure:
-
-        Select Task
-            Keep only observations whose task_index equals task_id.
-
-        Select Episodes
-            Group observations by episode_index and keep the first
-            max_episodes episodes in dataset order.
-
-        Select Observations
-            Within each selected episode, keep one observation every
-            observation_interval observations.
-
-    Given:
-
-        Task 2
-        ├── Episode 0
-        │   ├── Observation 0
-        │   ├── Observation 1
-        │   ├── Observation 2
-        │   ├── Observation 3
-        │   └── ...
-        │
-        ├── Episode 1
-        │   ├── Observation 0
-        │   ├── Observation 1
-        │   ├── Observation 2
-        │   ├── Observation 3
-        │   └── ...
-        │
-        └── Episode 2
-            └── ...
-
-        task_id=2
-        max_episodes=2
-        observation_interval=2
-
-    Select Episodes:
-
-        Episode 0
-        Episode 1
-
-    Select Observations:
-
-        Episode 0:
-            Observation 0
-            Observation 2
-            Observation 4
-            ...
-
-        Episode 1:
-            Observation 0
-            Observation 2
-            Observation 4
-            ...
-
-    Result:
-
-        Observation indices from:
-
-            Task 2
-            ├── Episode 0
-            │   ├── Observation 0
-            │   ├── Observation 2
-            │   ├── Observation 4
-            │   └── ...
-            │
-            └── Episode 1
-                ├── Observation 0
-                ├── Observation 2
-                ├── Observation 4
-                └── ...
-
-    Notes:
-
-        - Dataset order is preserved.
-        - Episode order is preserved.
-        - Observation order within each episode is preserved.
-        - Returned values are dataset indices.
-        - Returned indices can be used directly with:
-
-              sample = dataset[index]
-
-          during calibration.
-
-    Returns:
-        list[int]: Selected dataset indices.
-    """
-
+) -> list[int]:
+    """Select calibration observations for each requested global task ID."""
+    if not global_task_ids:
+        raise ValueError("global_task_ids must not be empty")
+    if len(set(global_task_ids)) != len(global_task_ids):
+        raise ValueError("global_task_ids must not contain duplicates")
     if max_episodes <= 0:
-        raise ValueError(
-            "max_episodes must be positive"
-        )
+        raise ValueError("max_episodes must be positive")
     if observation_interval <= 0:
-        raise ValueError(
-            "observation_interval must be positive"
-        )
+        raise ValueError("observation_interval must be positive")
 
+    selected_task_ids = set(global_task_ids)
+    selected_episodes = {task_id: OrderedDict() for task_id in global_task_ids}
     hf_dataset = dataset.hf_dataset
     task_indices = hf_dataset["task_index"]
     episode_indices = hf_dataset["episode_index"]
-    selected_episodes = OrderedDict()
     for dataset_index, sample_task_id in tqdm(enumerate(task_indices)):
-        if int(sample_task_id) != task_id:
+        task_id = int(sample_task_id)
+        if task_id not in selected_task_ids:
             continue
-        episode_index = int(
-            episode_indices[dataset_index]
-        )
-        if episode_index not in selected_episodes:
-            if len(selected_episodes) >= max_episodes:
+        episodes = selected_episodes[task_id]
+        episode_index = int(episode_indices[dataset_index])
+        if episode_index not in episodes:
+            if len(episodes) >= max_episodes:
                 continue
-            selected_episodes[episode_index] = []
-        selected_episodes[episode_index].append(
-            dataset_index
-        )
-    if not selected_episodes:
+            episodes[episode_index] = []
+        episodes[episode_index].append(dataset_index)
+
+    missing_task_ids = [
+        task_id for task_id, episodes in selected_episodes.items() if not episodes
+    ]
+    if missing_task_ids:
         raise RuntimeError(
-            f"No observations found for task_id={task_id}"
+            f"No observations found for global_task_ids={missing_task_ids}"
         )
+
     selected_indices = []
-    for episode_dataset_indices in selected_episodes.values():
-        selected_indices.extend(
-            episode_dataset_indices[
-                ::observation_interval
-            ]
-        )
+    for task_id in global_task_ids:
+        for episode_dataset_indices in selected_episodes[task_id].values():
+            selected_indices.extend(episode_dataset_indices[::observation_interval])
     print(
         f"[calibration-worker] Selected calibration observations "
-        f"task_id={task_id} "
-        f"episodes={len(selected_episodes)} "
-        f"max_episodes={max_episodes} "
+        f"global_task_ids={list(global_task_ids)} "
+        f"episodes_per_task={max_episodes} "
         f"observation_interval={observation_interval} "
         f"selected={len(selected_indices)}",
         flush=True,
     )
-
     return selected_indices
-
 
 
 class CalibrationDataset(Dataset):
@@ -193,15 +90,14 @@ class CalibrationDataset(Dataset):
         self,
         dataset: LeRobotDataset,
         *,
-        task_id: int,
+        global_task_ids: Sequence[int],
         max_episodes: int,
         observation_interval: int,
     ) -> None:
         self.dataset = dataset
-
         self.indices = select_obs_indices(
             dataset,
-            task_id=task_id,
+            global_task_ids=global_task_ids,
             max_episodes=max_episodes,
             observation_interval=observation_interval,
         )
@@ -213,14 +109,11 @@ class CalibrationDataset(Dataset):
         self,
         idx: int,
     ) -> Mapping[str, object]:
-        sample = self.dataset[
-            self.indices[idx]
-        ]
+        sample = self.dataset[self.indices[idx]]
 
         if not isinstance(sample, Mapping):
             raise TypeError(
-                "Dataset sample must be a mapping, "
-                f"got {type(sample)!r}"
+                "Dataset sample must be a mapping, " f"got {type(sample)!r}"
             )
 
         return sample
