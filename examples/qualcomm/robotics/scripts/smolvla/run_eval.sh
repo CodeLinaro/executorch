@@ -14,7 +14,7 @@ ROLLOUT_OUTPUT_DIRECTORY=/tmp/smolvla_qnn_videos
 
 # Every rollout mode uses one selection below. `compile-only` ignores both
 # because it only runs calibration. `INTERACTIVE=true` is only valid with
-# live-pre-gen-pte.
+# `MODE=live` in run_e2e.sh.
 INTERACTIVE=false
 ROLLOUT_CASES=(
   libero_spatial:3

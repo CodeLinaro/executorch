@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Edit these settings before running this script.
-# MODE: e2e, e2e-with-validate, live-pre-gen-pte, or compile-only.
+# MODE: e2e, e2e-with-validate, pre-gen-pte, live, or compile-only.
 MODE=e2e-with-validate
 REPO_ROOT=/local/mnt/workspace/boruchen/MLGdev/smolvla-robotics/executorch
 PYTHON_PARENT=/local/mnt/workspace/boruchen/MLGdev/smolvla-robotics
@@ -47,8 +47,11 @@ case "$MODE" in
   e2e-with-validate)
     args+=(--validate-graph-modules "${VALIDATION_STAGES[@]}")
     ;;
-  live-pre-gen-pte)
-    args+=(--serve-pre-gen-pte "$PTE")
+  pre-gen-pte)
+    args+=(--pre_gen_pte "$PTE")
+    ;;
+  live)
+    args+=(--pre_gen_pte "$PTE" --live)
     ;;
   compile-only)
     args+=(--compile-only)

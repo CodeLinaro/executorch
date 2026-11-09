@@ -14,6 +14,7 @@ from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
 )
 from torch import nn
 
+
 def apply_rope(
     states: torch.Tensor, freqs_cos: torch.Tensor, freqs_sin: torch.Tensor
 ) -> torch.Tensor:
@@ -236,9 +237,11 @@ class SmolVLAActionExpert(nn.Module):
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
     @classmethod
-    def from_hf_policy(cls, config: SmolVLAExpertConfig, policy_state_dict: Mapping[str, torch.Tensor]):
+    def from_hf_policy(
+        cls, config: SmolVLAExpertConfig, policy_state_dict: Mapping[str, torch.Tensor]
+    ):
         model = cls(config)
-        
+
         # Load action expert weight from huggingface
         action_expert_weight_from_hf = {
             (
@@ -250,9 +253,7 @@ class SmolVLAActionExpert(nn.Module):
             if key.startswith("model.action_")
             or key.startswith("model.vlm_with_expert.lm_expert.")
         }
-        model.load_state_dict(
-            action_expert_weight_from_hf
-        )
+        model.load_state_dict(action_expert_weight_from_hf)
         return model
 
     def get_example_inputs(self) -> tuple[torch.Tensor, ...]:

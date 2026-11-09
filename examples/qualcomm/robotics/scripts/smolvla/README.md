@@ -103,12 +103,13 @@ The rollout video is written to `--rollout-output-directory`.
 | Full E2E | no mode flag | Export, calibrate, quantize, compile PTE, then QNN rollout |
 | Graph validation | `--validate-graph-modules eager exported qdq` | Add rollout before export, after `torch.export`, and/or after PTQ + `convert_pt2e`; QNN rollout still runs afterwards |
 | Compile only | `--compile-only` | Export, calibrate, quantize, compile PTE; no rollout |
-| Existing PTE | `--pre-gen-pte PATH` | Skip export/calibration/quantization/compilation; deploy `PATH` and run one persistent QNN rollout |
-| PTE session | `--serve-pre-gen-pte PATH` | Skip compilation; deploy `PATH` and serve batch or interactive QNN rollouts until `eval.py` completes |
+| Existing PTE | `--pre_gen_pte PATH` | Skip export/calibration/quantization/compilation; deploy `PATH` and run batch QNN rollouts |
+| Live PTE session | `--pre_gen_pte PATH --live` | Skip compilation; deploy `PATH` and serve batch or interactive QNN rollouts until `eval.py` completes |
+
 
 `--validate-graph-modules` accepts `eager`, `exported`, `qdq`, or any combination. It cannot be
-combined with `--compile-only`, `--pre-gen-pte`, or `--serve-pre-gen-pte`. To validate only the
-pre-export eager model and final QNN PTE rollout, set `VALIDATION_STAGES=(eager)` in `run_e2e.sh`.
+combined with `--compile-only` or `--pre_gen_pte`. To validate only the pre-export eager model and
+final QNN PTE rollout, set `VALIDATION_STAGES=(eager)` in `run_e2e.sh`.
 
 ## Launcher scripts and rollout cases
 
@@ -121,7 +122,7 @@ examples/qualcomm/robotics/scripts/smolvla/run_eval.sh
 
 `run_eval.sh` always owns the rollout case list. It sends the same cases to every
 rollout backend selected by `run_e2e.sh`; for example, `e2e-with-validate` runs
-every listed case against exported, QDQ, and QNN backends. `compile-only` does not
+every listed case against exported, QDQ, and QNN backends. `compile_only` does not
 roll out and ignores the list, but `run_eval.sh` must still run to provide PTQ
 calibration observations.
 
@@ -132,7 +133,8 @@ Set the `MODE` variable in `run_e2e.sh` to one of:
 | `e2e` | Full export, calibration, compile, then QNN rollout |
 | `e2e-with-validate` | Full E2E plus eager, exported, and QDQ rollouts before QNN rollout |
 | `compile-only` | Export, calibration, and compile only; then shuts down `eval.py` |
-| `live-pre-gen-pte` | Deploy `PTE` and serve batch or interactive QNN rollouts |
+| `pre-gen-pte` | Deploy `PTE` and run batch QNN rollouts |
+| `live` | Deploy `PTE` and serve batch or interactive QNN rollouts |
 
 Configure the shared case list in `run_eval.sh`:
 
@@ -166,8 +168,7 @@ eager: each case
 → shutdown
 ```
 
-`INTERACTIVE=true` is the only exception. It requires `MODE=live-pre-gen-pte`,
-and runs `run_eval.sh` in the foreground. Commands are:
+`INTERACTIVE=true` is the only exception. It requires `MODE=live`, and runs `run_eval.sh` in the foreground. Commands are:
 
 ```text
 run libero_10 9
@@ -200,7 +201,7 @@ Key QNN-runner options:
 | Option | Meaning |
 | --- | --- |
 | `--rollout-case SUITE:TASK_ID` | Repeat for batch cases; used by every non-interactive rollout backend |
-| `--interactive` | Accept `run SUITE TASK_ID` and `exit` commands; requires `e2e.py --serve-pre-gen-pte` |
+| `--interactive` | Accept `run SUITE TASK_ID` and `exit` commands; requires `e2e.py --pre_gen_pte PATH --live` |
 | `--rollout-benchmark` | LIBERO suite: `libero_spatial`, `libero_object`, `libero_goal`, `libero_10`, or `libero_90` |
 | `--rollout-task-id` | Task ID local to `--rollout-benchmark` |
 | `--rollout-episode-seed` | LIBERO reset seed and host-provided rollout noise seed |

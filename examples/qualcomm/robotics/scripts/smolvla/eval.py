@@ -163,7 +163,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Read live rollout commands as 'run SUITE TASK_ID' or 'exit'. "
-            "Only supported by e2e.py --serve-pre-gen-pte."
+            "Only supported by e2e.py --pre_gen_pte with --live."
         ),
     )
     parser.add_argument(
@@ -656,7 +656,9 @@ def _run_selected_rollout(
 ) -> None:
     if args.interactive:
         if name != "qnn_live_session":
-            raise RuntimeError("--interactive requires e2e.py --serve-pre-gen-pte")
+            raise RuntimeError(
+                "--interactive requires e2e.py --pre_gen_pte with --live"
+            )
         _run_interactive_rollouts(
             client=client,
             args=args,
