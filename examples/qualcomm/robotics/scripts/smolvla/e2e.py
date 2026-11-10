@@ -1,93 +1,44 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-
-import torch
 
 from executorch.backends.qualcomm.export_utils import get_backend_type, make_quantizer
 from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_module import (
     VLAFlowMatchingExportableModule,
 )
-from executorch.examples.qualcomm.robotics.inference.policy_runner import PolicyRunner
-from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import (
-    SmolVLAActionExpert,
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
+    ACTION_EXPERT_GRAPH_NAME,
+    PREFIX_MODEL_GRAPH_NAME,
+    SmolVLAConfig,
+    VISION_ENCODER_GRAPH_NAME,
 )
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import (
+from executorch.examples.qualcomm.robotics.policies.smolvla.policy import (
     SmolVLAInputs,
-)
-from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import (
-    SmolVLAPrefixModel,
+    SmolVLAPolicy,
 )
 from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import (
     SmolVLAFlowMatching,
 )
-from executorch.examples.qualcomm.robotics.policies.smolvla.vision_encoder import (
-    SmolVLMVisionEncoder,
-)
 from executorch.examples.qualcomm.robotics.quantization.ptq import PTQ
-from executorch.examples.qualcomm.robotics.scripts.smolvla.config import (
-    ACTION_EXPERT_GRAPH_NAME,
-    PREFIX_MODEL_GRAPH_NAME,
-    SmolVLAConfig,
-    SmolVLAExpertConfig,
-    VISION_ENCODER_GRAPH_NAME,
-)
-from executorch.examples.qualcomm.robotics.scripts.smolvla.convert_weight import (
-    to_action_expert,
-    to_prefix_model,
-    to_vision_encoder,
-)
-from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
-from transformers import AutoConfig
+
+DEFAULT_MODEL_ID = "lerobot/smolvla_libero"
 
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 5555
 
 
-def load_module() -> SmolVLAFlowMatching:
+def load_module(model_id: str) -> SmolVLAFlowMatching:
     """Load eager SmolVLA components from the policy checkpoint."""
-    config = SmolVLAConfig()
-    policy_config_path = hf_hub_download(config.policy_repo_id, "config.json")
-    with open(policy_config_path) as file:
-        policy_config = json.load(file)
-    state_dict = load_file(hf_hub_download(config.policy_repo_id, "model.safetensors"))
-    vlm_config = AutoConfig.from_pretrained(policy_config["vlm_model_name"])
-
-    vision_encoder = SmolVLMVisionEncoder(vlm_config)
-    prefix_model = SmolVLAPrefixModel(config.create_prefix_model_args(vlm_config))
-    action_expert = SmolVLAActionExpert(
-        SmolVLAExpertConfig.from_policy_config(
-            policy_config,
-            config.prefix_length,
-            text_config=vlm_config.text_config,
-        )
-    )
-    modules = (vision_encoder, prefix_model, action_expert)
-    converted = (
-        to_vision_encoder(state_dict),
-        to_prefix_model(state_dict),
-        to_action_expert(state_dict),
-    )
-    for component, converted_state_dict in zip(modules, converted, strict=True):
-        component.load_state_dict(converted_state_dict, strict=True)
-        component.to(torch.float32).eval()
-
-    return SmolVLAFlowMatching(
-        vision_encoder,
-        prefix_model,
-        action_expert,
-        num_steps=config.num_steps,
-    )
+    return SmolVLAFlowMatching.from_hf_policy(model_id)
 
 
 def quantize(
     module: VLAFlowMatchingExportableModule,
+    config: SmolVLAConfig,
     *,
     soc_model: str,
     validate_eager: bool,
@@ -97,7 +48,9 @@ def quantize(
     """Export, calibrate, and convert Prefix and Action Expert modules."""
 
     if validate_eager:
-        _run_remote_rollout(module.model, name="eager_module_rollout")
+        _run_remote_rollout(
+            SmolVLAPolicy(module.model, config, seed=0), name="eager_module_rollout"
+        )
 
     module.export()
     logging.info("Exported SmolVLA components")
@@ -122,11 +75,15 @@ def quantize(
 
     if validate_exported:
         _run_remote_rollout(
-            SmolVLAFlowMatching(
-                module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-                module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-                module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-                num_steps=module.model.num_steps,
+            SmolVLAPolicy(
+                SmolVLAFlowMatching(
+                    module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+                    module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+                    module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+                    num_steps=module.model.num_steps,
+                ),
+                config,
+                seed=0,
             ),
             name="exported_module_rollout",
         )
@@ -194,11 +151,15 @@ def quantize(
 
     if validate_qdq:
         _run_remote_rollout(
-            SmolVLAFlowMatching(
-                module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-                module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-                module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-                num_steps=module.model.num_steps,
+            SmolVLAPolicy(
+                SmolVLAFlowMatching(
+                    module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+                    module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+                    module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+                    num_steps=module.model.num_steps,
+                ),
+                config,
+                seed=0,
             ),
             name="qdq_module_rollout",
         )
@@ -360,11 +321,6 @@ def build_parser() -> argparse.ArgumentParser:
             "specified multi-method PTE."
         ),
     )
-    parser.add_argument(
-        "--live",
-        action="store_true",
-        help="Serve a pre-generated PTE for an interactive-capable QNN session.",
-    )
     parser.add_argument("--runner", type=Path)
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--build-folder", default="build-android")
@@ -398,7 +354,7 @@ def _require_file(path: Path | None, option: str) -> Path:
     return resolved
 
 
-def _run_remote_rollout(policy: SmolVLAFlowMatching, *, name: str) -> None:
+def _run_remote_rollout(policy: SmolVLAPolicy, *, name: str) -> None:
     """Run an explicitly requested closed-loop validation stage."""
     from executorch.examples.qualcomm.robotics.remote_inference.server import (
         RemoteServer,
@@ -409,7 +365,6 @@ def _run_remote_rollout(policy: SmolVLAFlowMatching, *, name: str) -> None:
         WorkerType,
     )
 
-    policy_runner = PolicyRunner(policy)
     with RemoteServer(host=SERVER_HOST, port=SERVER_PORT) as server:
         server.accept()
         select_worker(server, worker=WorkerType.ROLLOUT, name=name)
@@ -423,7 +378,7 @@ def _run_remote_rollout(policy: SmolVLAFlowMatching, *, name: str) -> None:
             inputs = request.get("inputs")
             if not isinstance(inputs, dict):
                 raise TypeError("Rollout request requires an input mapping")
-            server.send(policy_runner.predict_action_chunk(inputs))
+            server.send(policy.predict_action_chunk(inputs))
 
 
 def _run_persistent_qnn_rollout(
@@ -506,8 +461,6 @@ def main(argv: Sequence[str] | None = None) -> Path:
     args = parser.parse_args(argv)
     if args.compile_only and args.pre_gen_pte is not None:
         parser.error("--compile-only cannot be combined with --pre_gen_pte")
-    if args.live and args.pre_gen_pte is None:
-        parser.error("--live requires --pre_gen_pte")
     if args.compile_profile_components and (
         args.pre_gen_pte is not None or args.validate_graph_modules is not None
     ):
@@ -524,11 +477,12 @@ def main(argv: Sequence[str] | None = None) -> Path:
     if args.pre_gen_pte is not None:
         pte_path = _require_file(args.pre_gen_pte, "--pre_gen_pte")
     else:
-        config = SmolVLAConfig()
-        module = VLAFlowMatchingExportableModule(load_module())
+        config = SmolVLAConfig.from_hf_policy(DEFAULT_MODEL_ID)
+        module = VLAFlowMatchingExportableModule(load_module(config.policy_repo_id))
         validation_stages = args.validate_graph_modules or ()
         quantize(
             module,
+            config,
             soc_model=args.soc_model,
             validate_eager="eager" in validation_stages,
             validate_exported="exported" in validation_stages,
@@ -545,23 +499,21 @@ def main(argv: Sequence[str] | None = None) -> Path:
             logging.info("Wrote SmolVLA component OpTrace PTEs: %s", pte_paths)
             _shutdown_remote_worker()
             return args.artifact
-        pte_path = compile(
-            module,
-            config,
-            artifact_dir=args.artifact,
-            soc_model=args.soc_model,
-            profile_level=args.profile_level,
-            online_prepare=args.online_prepare,
-        )
+        else:
+            pte_path = compile(
+                module,
+                config,
+                artifact_dir=args.artifact,
+                soc_model=args.soc_model,
+                profile_level=args.profile_level,
+                online_prepare=args.online_prepare,
+            )
+            logging.info("Wrote SmolVLA PTE: %s", pte_path)
 
     if args.compile_only:
         _shutdown_remote_worker()
     else:
-        _run_persistent_qnn_rollout(
-            args,
-            pte_path,
-            name="qnn_live_session" if args.live else "qnn_runner_rollout",
-        )
+        _run_persistent_qnn_rollout(args, pte_path)
         _shutdown_remote_worker()
     return pte_path
 

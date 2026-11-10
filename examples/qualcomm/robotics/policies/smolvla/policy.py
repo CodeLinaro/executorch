@@ -14,13 +14,12 @@ from a LeRobot batch to the forward() contract.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+
 import torch
 import torch.nn.functional as F
-from torch import Tensor, nn
 
-from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
-    SmolVLAConfig,
-)
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAConfig
+from torch import nn, Tensor
 
 
 @dataclass(frozen=True)
@@ -58,9 +57,7 @@ class SmolVLAInputs:
                     f"got {tuple(value.shape)}"
                 )
             if value.shape[0] != 1:
-                raise ValueError(
-                    f"{name} must have batch size 1, got {value.shape[0]}"
-                )
+                raise ValueError(f"{name} must have batch size 1, got {value.shape[0]}")
 
     def as_model_args(self) -> tuple[Tensor, ...]:
         return (
@@ -73,6 +70,26 @@ class SmolVLAInputs:
             self.self_attention_mask,
             self.cross_attention_mask,
             self.self_position_ids,
+        )
+
+    @classmethod
+    def from_tensor_mapping(cls, values: Mapping[str, object]) -> "SmolVLAInputs":
+        field_names = cls.__dataclass_fields__
+        if set(values) != set(field_names):
+            missing = sorted(set(field_names) - set(values))
+            extra = sorted(set(values) - set(field_names))
+            raise ValueError(f"Missing inputs: {missing}; unexpected inputs: {extra}")
+        return cls(**values)  # type: ignore[arg-type]
+
+    def to_tensor_mapping(self) -> dict[str, Tensor]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+    def to(self, device: str | torch.device) -> "SmolVLAInputs":
+        return SmolVLAInputs(
+            **{
+                name: value.to(device)
+                for name, value in self.to_tensor_mapping().items()
+            }
         )
 
 
@@ -91,12 +108,13 @@ class SmolVLAPolicy:
         self._generator = torch.Generator().manual_seed(seed)
 
     def prepare_images(self, batch: Mapping[str, Tensor]) -> tuple[Tensor, Tensor]:
-        """Mirrors SmolVLAPolicy.prepare_images: latest frame, resize with pad, [0, 1] -> [-1, 1]."""
         images = []
         for key in self.config.camera_keys:
             image = batch[key][:, -1] if batch[key].ndim == 5 else batch[key]
             if image.shape[1] != 3:
-                raise ValueError(f"{key} must have three channels, got {image.shape[1]}")
+                raise ValueError(
+                    f"{key} must have three channels, got {image.shape[1]}"
+                )
             image = resize_with_pad(
                 image.float(), self.config.image_size, self.config.image_size
             )
@@ -106,7 +124,6 @@ class SmolVLAPolicy:
         return pixel_values, image_masks
 
     def prepare_state(self, batch: Mapping[str, Tensor]) -> Tensor:
-        """Mirrors SmolVLAPolicy.prepare_state: latest frame, pad to state_dim."""
         state = batch[self.config.state_key]
         state = state[:, -1] if state.ndim == 3 else state
         if state.shape[-1] > self.config.state_dim:
@@ -116,7 +133,6 @@ class SmolVLAPolicy:
         return F.pad(state.float(), (0, self.config.state_dim - state.shape[-1]))
 
     def sample_noise(self) -> Tensor:
-        """Mirrors VLAFlowMatching.sample_noise with a seeded generator."""
         return torch.randn(
             (1, self.config.chunk_size, self.config.max_action_dim),
             generator=self._generator,
@@ -124,27 +140,8 @@ class SmolVLAPolicy:
 
     @torch.inference_mode()
     def predict_action_chunk(self, batch: Mapping[str, Tensor]) -> Tensor:
-        """Mirrors SmolVLAPolicy.predict_action_chunk: prepare, run the model, unpad."""
-        pixel_values, image_masks = self.prepare_images(batch)
-        state = self.prepare_state(batch)
-        noise = self.sample_noise()
-        language_mask = batch[self.config.language_mask_key].to(torch.bool)
-        (
-            self_attention_mask,
-            cross_attention_mask,
-            self_position_ids,
-        ) = self._build_suffix_attention(image_masks, language_mask)
-        inputs = SmolVLAInputs(
-            pixel_values=pixel_values,
-            image_masks=image_masks,
-            language_token_ids=batch[self.config.language_tokens_key].to(torch.int32),
-            language_mask=language_mask,
-            state=state,
-            noise=noise,
-            self_attention_mask=self_attention_mask,
-            cross_attention_mask=cross_attention_mask,
-            self_position_ids=self_position_ids,
-        )
+        """Predict one unpadded action chunk from a preprocessed batch."""
+        inputs = prepare_smolvla_inputs(batch, self.sample_noise(), self.config)
         actions = self.model(*inputs.as_model_args())
         return actions[:, :, : self.config.action_feature[0]]
 
@@ -157,7 +154,9 @@ class SmolVLAPolicy:
         chunk_size = self.config.chunk_size
         prefix_pad_mask = torch.cat(
             (
-                image_masks.repeat_interleave(self.config.image_tokens_per_camera, dim=1),
+                image_masks.repeat_interleave(
+                    self.config.image_tokens_per_camera, dim=1
+                ),
                 language_mask,
                 torch.ones(1, 1, dtype=torch.bool),
             ),
@@ -173,9 +172,61 @@ class SmolVLAPolicy:
             suffix_positions[None, :, None] >= suffix_positions[None, None, :]
         )
         cross_attention_mask = prefix_pad_mask[:, None, :].expand(-1, chunk_size, -1)
-        self_attention_mask = torch.cat((cross_attention_mask, suffix_causal_mask), dim=2)
+        self_attention_mask = torch.cat(
+            (cross_attention_mask, suffix_causal_mask), dim=2
+        )
         self_position_ids = prefix_pad_mask.sum(dim=1, keepdim=True) + suffix_positions
         return self_attention_mask, cross_attention_mask, self_position_ids
+
+
+def prepare_smolvla_inputs(
+    batch: Mapping[str, Tensor], noise: Tensor, config: SmolVLAConfig
+) -> SmolVLAInputs:
+    """Prepare one policy-preprocessed batch for static SmolVLA execution."""
+    images = []
+    for key in config.camera_keys:
+        image = batch[key][:, -1] if batch[key].ndim == 5 else batch[key]
+        if image.shape[1] != 3:
+            raise ValueError(f"{key} must have three channels, got {image.shape[1]}")
+        images.append(
+            resize_with_pad(image.float(), config.image_size, config.image_size) * 2.0
+            - 1.0
+        )
+    pixel_values = torch.stack(images, dim=1)
+    image_masks = torch.ones(1, config.num_cameras, dtype=torch.bool)
+    state = batch[config.state_key]
+    state = state[:, -1] if state.ndim == 3 else state
+    if state.shape[-1] > config.state_dim:
+        raise ValueError(
+            f"state width must be <= {config.state_dim}, got {state.shape[-1]}"
+        )
+    state = F.pad(state.float(), (0, config.state_dim - state.shape[-1]))
+    language_mask = batch[config.language_mask_key].to(torch.bool)
+    prefix_pad_mask = torch.cat(
+        (
+            image_masks.repeat_interleave(config.image_tokens_per_camera, dim=1),
+            language_mask,
+            torch.ones(1, 1, dtype=torch.bool),
+        ),
+        dim=1,
+    )
+    suffix_positions = torch.arange(config.chunk_size)
+    suffix_causal_mask = (
+        suffix_positions[None, :, None] >= suffix_positions[None, None, :]
+    )
+    cross_attention_mask = prefix_pad_mask[:, None, :].expand(-1, config.chunk_size, -1)
+    self_attention_mask = torch.cat((cross_attention_mask, suffix_causal_mask), dim=2)
+    return SmolVLAInputs(
+        pixel_values=pixel_values,
+        image_masks=image_masks,
+        language_token_ids=batch[config.language_tokens_key].to(torch.int32),
+        language_mask=language_mask,
+        state=state,
+        noise=noise,
+        self_attention_mask=self_attention_mask,
+        cross_attention_mask=cross_attention_mask,
+        self_position_ids=prefix_pad_mask.sum(dim=1, keepdim=True) + suffix_positions,
+    )
 
 
 def resize_with_pad(images: Tensor, height: int, width: int) -> Tensor:

@@ -13,9 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import (
-    SmolVLAInputs,
-)
+from executorch.examples.qualcomm.robotics.policies.smolvla.policy import SmolVLAInputs
 from torch import Tensor
 
 if TYPE_CHECKING:

@@ -24,7 +24,8 @@ from executorch.examples.qualcomm.robotics.datasets.utils import (
     CalibrationConfig,
     load_calibration_config,
 )
-from executorch.examples.qualcomm.robotics.policies.smolvla.input_contract import (
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAConfig
+from executorch.examples.qualcomm.robotics.policies.smolvla.policy import (
     prepare_smolvla_inputs,
 )
 from executorch.examples.qualcomm.robotics.remote_inference.client import RemoteClient
@@ -161,10 +162,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--interactive",
         action="store_true",
-        help=(
-            "Read live rollout commands as 'run SUITE TASK_ID' or 'exit'. "
-            "Only supported by e2e.py --pre_gen_pte with --live."
-        ),
+        help="Read live rollout commands as 'run SUITE TASK_ID [PROMPT]' or 'exit'.",
     )
     parser.add_argument(
         "--custom-text-prompt",
@@ -344,42 +342,37 @@ def load_policy_processors(
 
 def create_policy_input_preparation(
     policy_config: PreTrainedConfig,
+    smolvla_config: SmolVLAConfig,
     *,
     seed: int,
 ) -> PreparePolicyInputs:
     """Create a deterministic SmolVLA input preparation callable."""
-
     chunk_size = policy_config.chunk_size
     max_action_dimension = policy_config.max_action_dim
-
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
-
     if max_action_dimension <= 0:
         raise ValueError(
             "max_action_dim must be positive, " f"got {max_action_dimension}"
         )
-
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
 
     def prepare_policy_inputs(
-        observation: Mapping[str, object],
+        observation: Mapping[str, object]
     ) -> Mapping[str, Tensor]:
         observation_with_noise = dict(observation)
-
         observation_with_noise["noise"] = torch.randn(
-            (
-                1,
-                chunk_size,
-                max_action_dimension,
-            ),
+            (1, chunk_size, max_action_dimension),
             generator=generator,
             dtype=torch.float32,
         )
-
         return (
-            prepare_smolvla_inputs(observation_with_noise).to("cpu").to_tensor_mapping()
+            prepare_smolvla_inputs(
+                observation_with_noise, observation_with_noise["noise"], smolvla_config
+            )
+            .to("cpu")
+            .to_tensor_mapping()
         )
 
     return prepare_policy_inputs
@@ -402,6 +395,7 @@ def run_calibration_worker(
 
     prepare_policy_inputs = create_policy_input_preparation(
         policy_config,
+        SmolVLAConfig.from_hf_policy(policy_config.pretrained_path),
         seed=calibration_config.seed,
     )
     policy_preprocessor.reset()
@@ -584,7 +578,9 @@ def run_rollout_worker(
         f"seed_{args.rollout_episode_seed:03d}_{name}.mp4"
     )
     prepare_policy_inputs = create_policy_input_preparation(
-        policy_config, seed=args.rollout_episode_seed
+        policy_config,
+        SmolVLAConfig.from_hf_policy(args.model_id),
+        seed=args.rollout_episode_seed,
     )
     task_descriptions = list(env.call("task_description"))
     if len(task_descriptions) != 1 or not isinstance(task_descriptions[0], str):
@@ -655,10 +651,6 @@ def _run_selected_rollout(
     records: list[dict[str, object]],
 ) -> None:
     if args.interactive:
-        if name != "qnn_live_session":
-            raise RuntimeError(
-                "--interactive requires e2e.py --pre_gen_pte with --live"
-            )
         _run_interactive_rollouts(
             client=client,
             args=args,

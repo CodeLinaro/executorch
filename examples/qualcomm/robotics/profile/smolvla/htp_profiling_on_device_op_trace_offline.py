@@ -14,12 +14,15 @@ from executorch.backends.qualcomm.export_utils import (
     SimpleADB,
 )
 from executorch.backends.qualcomm.utils.utils import get_soc_to_chipset_map
-from executorch.examples.qualcomm.robotics.scripts.smolvla.config import (
+from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
     ACTION_EXPERT_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
     VISION_ENCODER_GRAPH_NAME,
 )
-from executorch.examples.qualcomm.robotics.scripts.smolvla.e2e import load_module
+from executorch.examples.qualcomm.robotics.scripts.smolvla.e2e import (
+    DEFAULT_MODEL_ID,
+    load_module,
+)
 
 _COMPONENTS = (
     VISION_ENCODER_GRAPH_NAME,
@@ -70,7 +73,7 @@ def _qnn_ordered_inputs(component_name: str, example_inputs: tuple) -> tuple:
 def _profile_components(
     args: argparse.Namespace, qnn_config: QnnConfig
 ) -> dict[str, object]:
-    model = load_module()
+    model = load_module(DEFAULT_MODEL_ID)
     profile_components: dict[str, object] = {}
     for component_name in _COMPONENTS:
         component_dir = args.artifact / component_name
