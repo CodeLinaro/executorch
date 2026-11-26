@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 _ACTION_HORIZON = 50
 _ACTION_DIM = 32
 _ACTIONS_SHAPE = (1, _ACTION_HORIZON, _ACTION_DIM)
+_TIMING_FIELDS = ("embedding_ms", "prefix_ms", "expert_ms", "total_ms")
 
 
 class PersistentRunnerPolicy:
@@ -30,11 +31,14 @@ class PersistentRunnerPolicy:
     device_tokenizer = True
 
     _MAGIC = 0x534D564C
-    _VERSION = 2
+    _VERSION = 3
     _REQUEST = 1
     _RESPONSE = 2
-    _REQUEST_HEADER = struct.Struct("!5I")
-    _RESPONSE_HEADER = struct.Struct("!5I")
+    _NEW_EPISODE = 1 << 0
+    # magic, version, type, request_id, flags, instruction_size
+    _REQUEST_HEADER = struct.Struct("!6I")
+    # magic, version, type, request_id, error, then device timing in microseconds
+    _RESPONSE_HEADER = struct.Struct("!9I")
 
     def __init__(
         self,
@@ -88,6 +92,29 @@ class PersistentRunnerPolicy:
                     ) from error
                 time.sleep(0.1)
 
+    def _wait_until_listening(self, timeout: float) -> None:
+        """Wait until the device runner accepts connections.
+
+        adb forward accepts on the host before the device port listens and then
+        closes the connection, so a successful connect alone proves nothing. A
+        connection that stays open without data means the runner accepted it.
+        """
+        endpoint = self._qnn_config.host or "127.0.0.1"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((endpoint, self._host_port), 1) as probe:
+                    probe.settimeout(0.5)
+                    if probe.recv(1) == b"":
+                        time.sleep(0.2)
+                        continue
+                    raise RuntimeError("Persistent SmolVLA runner sent unexpected data")
+            except socket.timeout:
+                return
+            except OSError:
+                time.sleep(0.2)
+        raise RuntimeError("Persistent SmolVLA runner did not start listening")
+
     def start(self) -> None:
         if self._socket is not None:
             return
@@ -95,6 +122,20 @@ class PersistentRunnerPolicy:
             from executorch.backends.qualcomm.export_utils import SimpleADB
 
             workspace = "/data/local/tmp/smolvla_persistent_runner"
+            runner_name = self._runner_path.name
+            # A runner left from an earlier session keeps the listen port, so the
+            # new runner fails to bind and the host would talk to the old model.
+            # Match the full command line: comm is truncated to 15 characters, and
+            # the bracket keeps the pattern from matching this shell itself.
+            stale_runner = f"[{runner_name[0]}]{runner_name[1:]} --model_path"
+            subprocess.run(
+                self._adb_command(
+                    "shell",
+                    f"pkill -f '{stale_runner}'; "
+                    f"while pgrep -f '{stale_runner}' >/dev/null; do sleep 0.1; done",
+                ),
+                check=True,
+            )
             adb = SimpleADB(
                 qnn_config=self._qnn_config,
                 pte_path=str(self._pte_path),
@@ -110,31 +151,30 @@ class PersistentRunnerPolicy:
                 ),
                 check=True,
             )
-            runner_name = self._runner_path.name
             tokenizer_name = self._tokenizer_path.resolve().name
             noise_args = ""
             if self.device_noise:
                 noise_args = f" --device_noise --noise_seed {self._noise_seed}"
                 if self._fixed_noise:
                     noise_args += " --fixed_noise"
+            # The braces keep the shell in the workspace so $! is the runner's pid
+            # and the pid file lands where _stop_device_runner() reads it.
             command = (
                 f"cd {workspace} && chmod +x {runner_name} && "
-                "export LD_LIBRARY_PATH=. && export ADSP_LIBRARY_PATH=. && "
-                f"./{runner_name} --model_path {self._pte_path.name} "
+                "export LD_LIBRARY_PATH=. ADSP_LIBRARY_PATH=. && "
+                f"{{ ./{runner_name} --model_path {self._pte_path.name} "
                 f"--tokenizer_path {tokenizer_name} "
                 f"--listen_port {self._device_port} "
                 f"--idle_timeout_seconds {self._idle_timeout_seconds}{noise_args} "
                 "> persistent_runner.log 2>&1 & "
-                "runner_pid=$!; echo $runner_pid > persistent_runner.pid; wait $runner_pid"
+                "echo $! > persistent_runner.pid; wait $!; }"
             )
             self._process = subprocess.Popen(
                 self._adb_command("shell", command),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            self._connect(60)
-            self._socket.close()
-            self._socket = None
+            self._wait_until_listening(120)
         except BaseException:
             self.close()
             raise
@@ -170,15 +210,18 @@ class PersistentRunnerPolicy:
         inputs: Mapping[str, Tensor],
         *,
         instruction: str,
-    ) -> Tensor:
+        new_episode: bool,
+    ) -> tuple[Tensor, dict[str, float]]:
+        """Return actions and the runner's device compute time in milliseconds."""
         return self.forward_prepared(
             SmolVLAInputs.from_tensor_mapping(inputs),
             instruction,
+            new_episode=new_episode,
         )
 
     def forward_prepared(
-        self, inputs: SmolVLAInputs, instruction: str | None = None
-    ) -> torch.Tensor:
+        self, inputs: SmolVLAInputs, instruction: str, *, new_episode: bool
+    ) -> tuple[Tensor, dict[str, float]]:
         if self._socket is None:
             self._connect(10)
         assert self._socket is not None
@@ -195,6 +238,7 @@ class PersistentRunnerPolicy:
                 self._VERSION,
                 self._REQUEST,
                 request_id,
+                self._NEW_EPISODE if new_episode else 0,
                 len(instruction_bytes),
             ),
             instruction_bytes,
@@ -207,7 +251,7 @@ class PersistentRunnerPolicy:
         try:
             self._socket.sendall(b"".join(payload))
             response = self._recv_exact(self._socket, self._RESPONSE_HEADER.size)
-            magic, version, message_type, response_id, error = (
+            magic, version, message_type, response_id, error, *timing_us = (
                 self._RESPONSE_HEADER.unpack(response)
             )
             if (magic, version, message_type, response_id) != (
@@ -228,7 +272,10 @@ class PersistentRunnerPolicy:
         finally:
             self._socket.close()
             self._socket = None
-        return torch.from_numpy(actions.reshape(_ACTIONS_SHAPE))
+        timing_ms = {
+            name: value / 1000.0 for name, value in zip(_TIMING_FIELDS, timing_us)
+        }
+        return torch.from_numpy(actions.reshape(_ACTIONS_SHAPE)), timing_ms
 
     def _stop_device_runner(self) -> None:
         subprocess.run(

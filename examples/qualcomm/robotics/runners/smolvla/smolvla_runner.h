@@ -42,6 +42,14 @@ struct PreparedInputs {
   std::vector<int32_t> prefix_position_ids;
 };
 
+// Device compute time of one action-chunk request, in microseconds.
+struct ExecutionTiming {
+  uint32_t embedding_us = 0;
+  uint32_t prefix_us = 0;
+  uint32_t expert_us = 0; // All denoise steps.
+  uint32_t total_us = 0;
+};
+
 class SmolVLARunner final {
  public:
   SmolVLARunner(std::string model_path, std::string tokenizer_path);
@@ -55,10 +63,14 @@ class SmolVLARunner final {
       uint64_t replan_index,
       PreparedInputs& inputs) const;
   void configure_device_noise(uint64_t seed, bool fixed_noise);
+  // Starts the next episode's noise chain; seeded from the base seed and an
+  // episode index the runner increments itself.
+  void start_device_noise_episode();
   void prepare_device_noise(PreparedInputs& inputs);
   executorch::runtime::Error execute(
       const PreparedInputs& inputs,
-      std::array<float, kActionElements>& actions);
+      std::array<float, kActionElements>& actions,
+      ExecutionTiming& timing);
 
  private:
   executorch::runtime::Result<executorch::aten::Tensor> execute_embedding(
@@ -84,6 +96,9 @@ class SmolVLARunner final {
   std::mt19937_64 noise_generator_;
   std::normal_distribution<float> noise_distribution_{0.0f, 1.0f};
   std::array<float, kActionElements> fixed_noise_{};
+  uint64_t noise_base_seed_ = 0;
+  uint64_t noise_episode_index_ = 0;
+  bool noise_episode_started_ = false;
   bool device_noise_fixed_ = false;
   bool has_fixed_noise_ = false;
 };

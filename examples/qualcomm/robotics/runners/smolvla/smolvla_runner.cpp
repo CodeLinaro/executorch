@@ -1,6 +1,7 @@
 #include "smolvla_runner.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -41,6 +42,21 @@ bool is_float_tensor(
     }
   }
   return true;
+}
+
+uint64_t splitmix64(uint64_t value) {
+  value += 0x9E3779B97F4A7C15ULL;
+  value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  value = (value ^ (value >> 27)) * 0x94D049BB133111EBULL;
+  return value ^ (value >> 31);
+}
+
+using Clock = std::chrono::steady_clock;
+
+uint32_t elapsed_us(Clock::time_point start, Clock::time_point end) {
+  return static_cast<uint32_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+          .count());
 }
 
 } // namespace
@@ -217,13 +233,32 @@ void SmolVLARunner::prepare_noise(
   }
 }
 void SmolVLARunner::configure_device_noise(uint64_t seed, bool fixed_noise) {
-  noise_generator_.seed(seed);
-  noise_distribution_.reset();
+  noise_base_seed_ = seed;
+  noise_episode_index_ = 0;
+  noise_episode_started_ = false;
   device_noise_fixed_ = fixed_noise;
   has_fixed_noise_ = false;
 }
 
+void SmolVLARunner::start_device_noise_episode() {
+  const uint64_t episode_seed =
+      splitmix64(noise_base_seed_ ^ splitmix64(noise_episode_index_));
+  ET_LOG(
+      Info,
+      "SmolVLA noise episode=%llu seed=%llu",
+      static_cast<unsigned long long>(noise_episode_index_),
+      static_cast<unsigned long long>(episode_seed));
+  noise_generator_.seed(episode_seed);
+  noise_distribution_.reset();
+  has_fixed_noise_ = false;
+  noise_episode_started_ = true;
+  ++noise_episode_index_;
+}
+
 void SmolVLARunner::prepare_device_noise(PreparedInputs& inputs) {
+  if (!noise_episode_started_) {
+    start_device_noise_episode();
+  }
   inputs.noise.resize(kActionElements);
   if (device_noise_fixed_ && has_fixed_noise_) {
     std::copy(fixed_noise_.begin(), fixed_noise_.end(), inputs.noise.begin());
@@ -367,14 +402,18 @@ Error SmolVLARunner::execute_expert(
 
 Error SmolVLARunner::execute(
     const PreparedInputs& inputs,
-    std::array<float, kActionElements>& actions) {
+    std::array<float, kActionElements>& actions,
+    ExecutionTiming& timing) {
   ET_CHECK_OK_OR_RETURN_ERROR(load());
 
+  const auto started = Clock::now();
   auto prefix_embeddings = execute_embedding(inputs);
   if (!prefix_embeddings.ok()) {
     return prefix_embeddings.error();
   }
+  const auto embedded = Clock::now();
   ET_CHECK_OK_OR_RETURN_ERROR(execute_prefix(*prefix_embeddings, inputs));
+  const auto prefixed = Clock::now();
 
   std::copy(inputs.noise.begin(), inputs.noise.end(), actions_.begin());
   for (size_t step = 0; step < kDenoiseSteps; ++step) {
@@ -391,7 +430,12 @@ Error SmolVLARunner::execute(
       }
     }
   }
+  const auto finished = Clock::now();
   actions = actions_;
+  timing.embedding_us = elapsed_us(started, embedded);
+  timing.prefix_us = elapsed_us(embedded, prefixed);
+  timing.expert_us = elapsed_us(prefixed, finished);
+  timing.total_us = elapsed_us(started, finished);
   return Error::Ok;
 }
 

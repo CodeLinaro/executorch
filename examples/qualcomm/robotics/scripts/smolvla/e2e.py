@@ -450,11 +450,17 @@ def _run_persistent_qnn_rollout(
                 raise TypeError("QNN rollout request must be a mapping")
             instruction = request.get("instruction")
             inputs = request.get("inputs")
+            new_episode = request.get("new_episode")
             if not isinstance(instruction, str) or not instruction:
                 raise ValueError("QNN rollout request requires an instruction")
             if not isinstance(inputs, dict):
                 raise TypeError("QNN rollout request requires an input mapping")
-            server.send(policy.predict_action_chunk(inputs, instruction=instruction))
+            if not isinstance(new_episode, bool):
+                raise TypeError("QNN rollout request requires a new_episode flag")
+            actions, device_timing_ms = policy.predict_action_chunk(
+                inputs, instruction=instruction, new_episode=new_episode
+            )
+            server.send({"actions": actions, "device_timing_ms": device_timing_ms})
 
 
 def _shutdown_remote_worker() -> None:

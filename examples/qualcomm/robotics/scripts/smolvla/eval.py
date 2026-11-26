@@ -482,7 +482,7 @@ def _run_rollout_cases(
         args.rollout_benchmark, args.rollout_task_id = _parse_rollout_case(
             argparse.ArgumentParser(add_help=False), rollout_case
         )
-        result = run_rollout_worker(
+        result, device_timings_ms = run_rollout_worker(
             client=client,
             args=args,
             policy_config=policy_config,
@@ -490,7 +490,13 @@ def _run_rollout_cases(
             policy_postprocessor=policy_postprocessor,
             name=f"{name}_{index:02d}",
         )
-        _record_rollout(records, args=args, graph=name, result=result)
+        _record_rollout(
+            records,
+            args=args,
+            graph=name,
+            result=result,
+            device_timings_ms=device_timings_ms,
+        )
 
 
 def _run_interactive_rollouts(
@@ -535,7 +541,7 @@ def _run_interactive_rollouts(
         args.custom_text_prompt = command_prompt
         case_index += 1
         try:
-            result = run_rollout_worker(
+            result, device_timings_ms = run_rollout_worker(
                 client=client,
                 args=args,
                 policy_config=policy_config,
@@ -548,7 +554,13 @@ def _run_interactive_rollouts(
             continue
         finally:
             args.custom_text_prompt = original_prompt
-        _record_rollout(records, args=args, graph=name, result=result)
+        _record_rollout(
+            records,
+            args=args,
+            graph=name,
+            result=result,
+            device_timings_ms=device_timings_ms,
+        )
 
 
 def run_rollout_worker(
@@ -559,7 +571,7 @@ def run_rollout_worker(
     policy_preprocessor: Any,
     policy_postprocessor: Any,
     name: str = "rollout",
-) -> EpisodeResult:
+) -> tuple[EpisodeResult, list[dict[str, float]]]:
     """Run one remote closed-loop rollout."""
     env_cfg = LiberoEnv(
         task=args.rollout_benchmark,
@@ -593,8 +605,22 @@ def run_rollout_worker(
             flush=True,
         )
 
+    # The first request of each episode tells the device runner to start a new
+    # noise chain. QNN rollouts reply with actions plus device compute timing;
+    # eager validation rollouts reply with the action tensor only.
+    new_episode = True
+    device_timings_ms: list[dict[str, float]] = []
+
     def predict_action_chunk(inputs: Mapping[str, Tensor]) -> object:
-        return client.exchange({"instruction": instruction, "inputs": dict(inputs)})
+        nonlocal new_episode
+        response = client.exchange(
+            {"instruction": instruction, "inputs": dict(inputs), "new_episode": new_episode}
+        )
+        new_episode = False
+        if isinstance(response, dict):
+            device_timings_ms.append(response["device_timing_ms"])
+            return response["actions"]
+        return response
 
     rollout = SimulationRollout(
         env=env,
@@ -611,7 +637,7 @@ def run_rollout_worker(
         task_override=args.custom_text_prompt,
     )
     result = rollout.run(seed=args.rollout_episode_seed)
-    return result
+    return result, device_timings_ms
 
 
 def _record_rollout(
@@ -620,6 +646,7 @@ def _record_rollout(
     args: argparse.Namespace,
     graph: str,
     result: EpisodeResult,
+    device_timings_ms: list[dict[str, float]],
 ) -> None:
     record = {
         "graph": graph,
@@ -630,6 +657,12 @@ def _record_rollout(
         "success": result.success,
         "video_path": str(result.video_path) if result.video_path else None,
     }
+    if device_timings_ms:
+        record["mean_device_ms"] = {
+            name: sum(timing[name] for timing in device_timings_ms)
+            / len(device_timings_ms)
+            for name in device_timings_ms[0]
+        }
     records.append(record)
     print(f"[eval-site] Rollout summary {record}", flush=True)
 

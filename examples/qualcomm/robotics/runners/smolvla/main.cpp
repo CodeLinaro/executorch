@@ -42,9 +42,11 @@ namespace example::smolvla {
 namespace {
 
 constexpr uint32_t kProtocolMagic = 0x534D564C;
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 constexpr uint32_t kRequestType = 1;
 constexpr uint32_t kResponseType = 2;
+// Request flag: first request of a new episode; starts a fresh noise chain.
+constexpr uint32_t kNewEpisodeFlag = 1u << 0;
 constexpr size_t kMaxInstructionBytes = 4096;
 
 template <typename T>
@@ -168,16 +170,17 @@ bool recv_request(
   uint32_t magic;
   uint32_t version;
   uint32_t type;
+  uint32_t flags;
   if (!recv_u32(socket, magic) || !recv_u32(socket, version) ||
-      !recv_u32(socket, type) || !recv_u32(socket, request_id)) {
+      !recv_u32(socket, type) || !recv_u32(socket, request_id) ||
+      !recv_u32(socket, flags)) {
     return false;
   }
   if (magic != kProtocolMagic || version != kProtocolVersion ||
-      type != kRequestType) {
+      type != kRequestType || (flags & ~kNewEpisodeFlag) != 0) {
     ET_LOG(Error, "Invalid persistent SmolVLA request header");
     return false;
   }
-
   uint32_t instruction_size;
   if (!recv_u32(socket, instruction_size) || instruction_size == 0 ||
       instruction_size > kMaxInstructionBytes) {
@@ -200,6 +203,9 @@ bool recv_request(
     return false;
   }
   if (device_noise) {
+    if (flags & kNewEpisodeFlag) {
+      runner.start_device_noise_episode();
+    }
     runner.prepare_device_noise(inputs);
   } else {
     inputs.noise.resize(kActionElements);
@@ -215,11 +221,16 @@ bool send_response(
     int socket,
     uint32_t request_id,
     executorch::runtime::Error error,
+    const ExecutionTiming& timing,
     const std::array<float, kActionElements>& actions) {
   return send_u32(socket, kProtocolMagic) &&
       send_u32(socket, kProtocolVersion) && send_u32(socket, kResponseType) &&
       send_u32(socket, request_id) &&
       send_u32(socket, static_cast<uint32_t>(error)) &&
+      send_u32(socket, timing.embedding_us) &&
+      send_u32(socket, timing.prefix_us) &&
+      send_u32(socket, timing.expert_us) &&
+      send_u32(socket, timing.total_us) &&
       (error != executorch::runtime::Error::Ok ||
        send_all(socket, actions.data(), actions.size() * sizeof(float)));
 }
@@ -256,6 +267,7 @@ int serve_persistent(
   PreparedInputs inputs;
   std::string instruction;
   std::array<float, kActionElements> actions;
+  ExecutionTiming timing;
   uint32_t request_id;
   pollfd poll_fd{listener, POLLIN, 0};
   while (true) {
@@ -283,10 +295,11 @@ int serve_persistent(
         connection, runner, device_noise, inputs, instruction, request_id)) {
       executorch::runtime::Error error =
           runner.prepare_language(instruction, inputs);
+      timing = ExecutionTiming{};
       if (error == executorch::runtime::Error::Ok) {
-        error = runner.execute(inputs, actions);
+        error = runner.execute(inputs, actions, timing);
       }
-      if (!send_response(connection, request_id, error, actions)) {
+      if (!send_response(connection, request_id, error, timing, actions)) {
         break;
       }
     }
@@ -360,12 +373,20 @@ int main(int argc, char** argv) {
     return 5;
   }
   std::array<float, example::smolvla::kActionElements> actions;
-  status = runner.execute(inputs, actions);
+  example::smolvla::ExecutionTiming timing;
+  status = runner.execute(inputs, actions, timing);
   if (status != executorch::runtime::Error::Ok) {
     ET_LOG(
         Error, "SmolVLA execution failed: 0x%x", static_cast<unsigned>(status));
     return 6;
   }
+  ET_LOG(
+      Info,
+      "SmolVLA timing us: embedding=%u prefix=%u expert=%u total=%u",
+      timing.embedding_us,
+      timing.prefix_us,
+      timing.expert_us,
+      timing.total_us);
   if (!example::smolvla::write_actions(FLAGS_output_path, actions)) {
     return 7;
   }
