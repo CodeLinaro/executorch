@@ -11,14 +11,16 @@
 
 #include <executorch/extension/module/module.h>
 #include <executorch/runtime/core/error.h>
+#include <executorch/runtime/core/result.h>
 
 namespace example::smolvla {
 
 constexpr size_t kNumCameras = 2;
 constexpr size_t kImageElements = 3 * 512 * 512;
-constexpr size_t kVisionEmbeddingElements = 64 * 960;
+constexpr size_t kImageTokensPerCamera = 64;
 constexpr size_t kLanguageTokens = 48;
 constexpr size_t kPrefixLength = 177;
+constexpr float kPrefixPaddingMaskValue = -255.0f;
 constexpr size_t kActionHorizon = 50;
 constexpr size_t kActionElements = 50 * 32;
 constexpr size_t kPrefixLayers = 16;
@@ -36,6 +38,8 @@ struct PreparedInputs {
   std::vector<uint8_t> self_attention_mask;
   std::vector<uint8_t> cross_attention_mask;
   std::vector<int64_t> self_position_ids;
+  std::vector<float> prefix_attention_mask;
+  std::vector<int32_t> prefix_position_ids;
 };
 
 class SmolVLARunner final {
@@ -57,10 +61,11 @@ class SmolVLARunner final {
       std::array<float, kActionElements>& actions);
 
  private:
-  executorch::runtime::Error execute_vision(
-      const float* pixels,
-      float* embeddings);
-  executorch::runtime::Error execute_prefix(const PreparedInputs& inputs);
+  executorch::runtime::Result<executorch::aten::Tensor> execute_embedding(
+      const PreparedInputs& inputs);
+  executorch::runtime::Error execute_prefix(
+      const executorch::aten::Tensor& prefix_embeddings,
+      const PreparedInputs& inputs);
   executorch::runtime::Error execute_expert(
       const PreparedInputs& inputs,
       float timestep);
@@ -69,7 +74,6 @@ class SmolVLARunner final {
   std::string tokenizer_path_;
   std::unique_ptr<executorch::extension::Module> module_;
   std::unique_ptr<tokenizers::Tokenizer> tokenizer_;
-  std::array<float, kNumCameras * kVisionEmbeddingElements> image_embeddings_{};
   std::array<float, kActionElements> actions_{};
   std::array<float, kActionElements> velocity_{};
   std::array<std::vector<float>, kPrefixLayers> prefix_keys_;

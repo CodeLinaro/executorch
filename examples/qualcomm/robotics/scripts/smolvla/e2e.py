@@ -11,14 +11,11 @@ from executorch.examples.qualcomm.robotics.export.vla_flow_matching_exportable_m
 )
 from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
     ACTION_EXPERT_GRAPH_NAME,
+    EMBEDDING_MODEL_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
     SmolVLAConfig,
-    VISION_ENCODER_GRAPH_NAME,
 )
-from executorch.examples.qualcomm.robotics.policies.smolvla.policy import (
-    SmolVLAInputs,
-    SmolVLAPolicy,
-)
+from executorch.examples.qualcomm.robotics.policies.smolvla.policy import SmolVLAInputs
 from executorch.examples.qualcomm.robotics.policies.smolvla.smolvla_flow_matching import (
     SmolVLAFlowMatching,
 )
@@ -36,58 +33,60 @@ def load_module(model_id: str) -> SmolVLAFlowMatching:
     return SmolVLAFlowMatching.from_hf_policy(model_id)
 
 
+def _make_16a8w_quantizer(soc_model: str):
+    from executorch.backends.qualcomm.quantizer.quantizer import QuantDtype
+
+    quantizer = make_quantizer(
+        quant_dtype=QuantDtype.use_16a8w,
+        per_channel_linear=True,
+        per_channel_conv=True,
+        backend=get_backend_type("htp"),
+        soc_model=soc_model,
+    )
+    quantizer.set_convert_linear_to_conv2d(True)
+    return quantizer
+
+
 def quantize(
     module: VLAFlowMatchingExportableModule,
     config: SmolVLAConfig,
     *,
     soc_model: str,
+    embedding_precision: str,
     validate_eager: bool,
     validate_exported: bool,
     validate_qdq: bool,
 ) -> None:
-    """Export, calibrate, and convert Prefix and Action Expert modules."""
+    """Export, calibrate, and convert SmolVLA modules; prefix and expert use 16a8w PTQ."""
 
     if validate_eager:
-        _run_remote_rollout(
-            SmolVLAPolicy(module.model, config, seed=0), name="eager_module_rollout"
-        )
+        _run_remote_rollout(module.model, config, name="eager_module_rollout")
 
     module.export()
     logging.info("Exported SmolVLA components")
-    from executorch.backends.qualcomm.quantizer.quantizer import QuantDtype
-
-    prefix_quantizer = make_quantizer(
-        quant_dtype=QuantDtype.use_16a8w,
-        per_channel_linear=True,
-        per_channel_conv=True,
-        backend=get_backend_type("htp"),
-        soc_model=soc_model,
-    )
-    prefix_quantizer.set_convert_linear_to_conv2d(True)
-    action_expert_quantizer = make_quantizer(
-        quant_dtype=QuantDtype.use_16a8w,
-        per_channel_linear=True,
-        per_channel_conv=True,
-        backend=get_backend_type("htp"),
-        soc_model=soc_model,
-    )
-    action_expert_quantizer.set_convert_linear_to_conv2d(True)
+    prefix_quantizer = _make_16a8w_quantizer(soc_model)
+    action_expert_quantizer = _make_16a8w_quantizer(soc_model)
 
     if validate_exported:
         _run_remote_rollout(
-            SmolVLAPolicy(
-                SmolVLAFlowMatching(
-                    module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-                    module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-                    module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-                    num_steps=module.model.num_steps,
-                ),
-                config,
-                seed=0,
+            SmolVLAFlowMatching(
+                module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME],
+                module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+                module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+                num_steps=module.model.num_steps,
             ),
+            config,
             name="exported_module_rollout",
         )
 
+    prepared_embedding = (
+        prepare_pt2e(
+            module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME],
+            _make_16a8w_quantizer(soc_model),
+        )
+        if embedding_precision == "16a8w"
+        else module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME]
+    )
     prepared_prefix = prepare_pt2e(
         module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
         prefix_quantizer,
@@ -97,7 +96,7 @@ def quantize(
         action_expert_quantizer,
     )
     prepared_policy = SmolVLAFlowMatching(
-        module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+        prepared_embedding,
         prepared_prefix,
         prepared_action_expert,
         num_steps=module.model.num_steps,
@@ -144,6 +143,10 @@ def quantize(
         server.send(True)
     logging.info("Calibrated SmolVLA with %d input(s)", calibrated)
 
+    if embedding_precision == "16a8w":
+        module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME] = convert_pt2e(
+            prepared_embedding
+        )
     module.exported_modules[PREFIX_MODEL_GRAPH_NAME] = convert_pt2e(prepared_prefix)
     module.exported_modules[ACTION_EXPERT_GRAPH_NAME] = convert_pt2e(
         prepared_action_expert
@@ -151,16 +154,13 @@ def quantize(
 
     if validate_qdq:
         _run_remote_rollout(
-            SmolVLAPolicy(
-                SmolVLAFlowMatching(
-                    module.exported_modules[VISION_ENCODER_GRAPH_NAME],
-                    module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
-                    module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
-                    num_steps=module.model.num_steps,
-                ),
-                config,
-                seed=0,
+            SmolVLAFlowMatching(
+                module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME],
+                module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
+                module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
+                num_steps=module.model.num_steps,
             ),
+            config,
             name="qdq_module_rollout",
         )
 
@@ -172,6 +172,7 @@ def compile(
     artifact_dir: Path,
     soc_model: str,
     profile_level: int,
+    embedding_precision: str,
     online_prepare: bool,
 ) -> Path:
     """Lower all SmolVLA components as named methods in one PTE."""
@@ -191,26 +192,30 @@ def compile(
         profile_level=profile_level,
         online_prepare=online_prepare,
     )
-    fp16_specs = generate_qnn_executorch_compiler_spec(
-        soc_model=chipset,
-        backend_options=generate_htp_compiler_spec(use_fp16=True),
-        profile_level=profile_level,
-        online_prepare=online_prepare,
+    embedding_specs = (
+        quantized_specs
+        if embedding_precision == "16a8w"
+        else generate_qnn_executorch_compiler_spec(
+            soc_model=chipset,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+            profile_level=profile_level,
+            online_prepare=online_prepare,
+        )
     )
     exported_modules = {
-        VISION_ENCODER_GRAPH_NAME: module.exported_modules[VISION_ENCODER_GRAPH_NAME],
+        EMBEDDING_MODEL_GRAPH_NAME: module.exported_modules[EMBEDDING_MODEL_GRAPH_NAME],
         PREFIX_MODEL_GRAPH_NAME: module.exported_modules[PREFIX_MODEL_GRAPH_NAME],
         ACTION_EXPERT_GRAPH_NAME: module.exported_modules[ACTION_EXPERT_GRAPH_NAME],
     }
     edge_program = to_edge_transform_and_lower_to_qnn(
         exported_modules,
         {
-            VISION_ENCODER_GRAPH_NAME: module.model.vision_encoder.get_example_inputs(),
+            EMBEDDING_MODEL_GRAPH_NAME: module.model.embedding_model.get_example_inputs(),
             PREFIX_MODEL_GRAPH_NAME: module.model.prefix_model.get_example_inputs(),
             ACTION_EXPERT_GRAPH_NAME: module.model.action_expert.get_example_inputs(),
         },
         {
-            VISION_ENCODER_GRAPH_NAME: fp16_specs,
+            EMBEDDING_MODEL_GRAPH_NAME: embedding_specs,
             PREFIX_MODEL_GRAPH_NAME: quantized_specs,
             ACTION_EXPERT_GRAPH_NAME: quantized_specs,
         },
@@ -232,6 +237,7 @@ def compile_profile_components(
     artifact_dir: Path,
     soc_model: str,
     profile_level: int,
+    embedding_precision: str,
     online_prepare: bool,
 ) -> dict[str, Path]:
     """Write one offline OpTrace-instrumented PTE for each SmolVLA component."""
@@ -249,28 +255,28 @@ def compile_profile_components(
             "SmolVLA component OpTrace PTEs require offline prepare and profile level 3"
         )
     chipset = get_soc_to_chipset_map()[soc_model]
+    spec = generate_qnn_executorch_compiler_spec(
+        soc_model=chipset,
+        backend_options=generate_htp_compiler_spec(use_fp16=False),
+        profile_level=profile_level,
+        online_prepare=online_prepare,
+    )
     specs = {
-        VISION_ENCODER_GRAPH_NAME: generate_qnn_executorch_compiler_spec(
-            soc_model=chipset,
-            backend_options=generate_htp_compiler_spec(use_fp16=True),
-            profile_level=profile_level,
-            online_prepare=online_prepare,
+        EMBEDDING_MODEL_GRAPH_NAME: (
+            spec
+            if embedding_precision == "16a8w"
+            else generate_qnn_executorch_compiler_spec(
+                soc_model=chipset,
+                backend_options=generate_htp_compiler_spec(use_fp16=True),
+                profile_level=profile_level,
+                online_prepare=online_prepare,
+            )
         ),
-        PREFIX_MODEL_GRAPH_NAME: generate_qnn_executorch_compiler_spec(
-            soc_model=chipset,
-            backend_options=generate_htp_compiler_spec(use_fp16=False),
-            profile_level=profile_level,
-            online_prepare=online_prepare,
-        ),
-        ACTION_EXPERT_GRAPH_NAME: generate_qnn_executorch_compiler_spec(
-            soc_model=chipset,
-            backend_options=generate_htp_compiler_spec(use_fp16=False),
-            profile_level=profile_level,
-            online_prepare=online_prepare,
-        ),
+        PREFIX_MODEL_GRAPH_NAME: spec,
+        ACTION_EXPERT_GRAPH_NAME: spec,
     }
     example_inputs = {
-        VISION_ENCODER_GRAPH_NAME: module.model.vision_encoder.get_example_inputs(),
+        EMBEDDING_MODEL_GRAPH_NAME: module.model.embedding_model.get_example_inputs(),
         PREFIX_MODEL_GRAPH_NAME: module.model.prefix_model.get_example_inputs(),
         ACTION_EXPERT_GRAPH_NAME: module.model.action_expert.get_example_inputs(),
     }
@@ -296,6 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="smolvla-e2e")
     parser.add_argument("--soc-model", default="SM8850")
     parser.add_argument("--artifact", type=Path, default=Path("smolvla_qnn"))
+    parser.add_argument(
+        "--embedding-precision",
+        choices=("16a8w", "fp16"),
+        default="16a8w",
+        help="Compile embedding_model with 16a8w PTQ (default) or fp16.",
+    )
     parser.add_argument(
         "--validate-graph-modules",
         choices=("eager", "exported", "qdq"),
@@ -339,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Export, calibrate, quantize, then write standalone offline OpTrace PTEs "
-            "for vision_encoder, prefix_model, and action_expert."
+            "for embedding_model, prefix_model, and action_expert."
         ),
     )
     return parser
@@ -354,8 +366,10 @@ def _require_file(path: Path | None, option: str) -> Path:
     return resolved
 
 
-def _run_remote_rollout(policy: SmolVLAPolicy, *, name: str) -> None:
-    """Run an explicitly requested closed-loop validation stage."""
+def _run_remote_rollout(
+    model: SmolVLAFlowMatching, config: SmolVLAConfig, *, name: str
+) -> None:
+    """Run a validation rollout on eval-site prepared model inputs."""
     from executorch.examples.qualcomm.robotics.remote_inference.server import (
         RemoteServer,
     )
@@ -378,7 +392,8 @@ def _run_remote_rollout(policy: SmolVLAPolicy, *, name: str) -> None:
             inputs = request.get("inputs")
             if not isinstance(inputs, dict):
                 raise TypeError("Rollout request requires an input mapping")
-            server.send(policy.predict_action_chunk(inputs))
+            actions = model(*SmolVLAInputs.from_tensor_mapping(inputs).as_model_args())
+            server.send(actions[:, :, : config.action_feature[0]])
 
 
 def _run_persistent_qnn_rollout(
@@ -484,6 +499,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
             module,
             config,
             soc_model=args.soc_model,
+            embedding_precision=args.embedding_precision,
             validate_eager="eager" in validation_stages,
             validate_exported="exported" in validation_stages,
             validate_qdq="qdq" in validation_stages,
@@ -494,6 +510,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
                 artifact_dir=args.artifact,
                 soc_model=args.soc_model,
                 profile_level=args.profile_level,
+                embedding_precision=args.embedding_precision,
                 online_prepare=args.online_prepare,
             )
             logging.info("Wrote SmolVLA component OpTrace PTEs: %s", pte_paths)
@@ -506,6 +523,7 @@ def main(argv: Sequence[str] | None = None) -> Path:
                 artifact_dir=args.artifact,
                 soc_model=args.soc_model,
                 profile_level=args.profile_level,
+                embedding_precision=args.embedding_precision,
                 online_prepare=args.online_prepare,
             )
             logging.info("Wrote SmolVLA PTE: %s", pte_path)

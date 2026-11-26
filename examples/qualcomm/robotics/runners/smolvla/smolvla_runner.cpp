@@ -19,7 +19,7 @@ using executorch::extension::from_blob;
 using executorch::runtime::Error;
 using executorch::runtime::EValue;
 
-constexpr char kVisionMethod[] = "vision_encoder";
+constexpr char kEmbeddingMethod[] = "embedding_model";
 constexpr char kPrefixMethod[] = "prefix_model";
 constexpr char kExpertMethod[] = "action_expert";
 
@@ -73,7 +73,7 @@ Error SmolVLARunner::load() {
       return names_result.error();
     }
     const auto& names = names_result.get();
-    for (const char* name : {kVisionMethod, kPrefixMethod, kExpertMethod}) {
+    for (const char* name : {kEmbeddingMethod, kPrefixMethod, kExpertMethod}) {
       if (names.count(name) == 0) {
         ET_LOG(Error, "Required SmolVLA method %s is missing", name);
         return Error::NotFound;
@@ -145,13 +145,33 @@ Error SmolVLARunner::prepare_language(
   std::array<uint8_t, kPrefixLength> prefix_mask{};
   for (size_t camera = 0; camera < kNumCameras; ++camera) {
     const uint8_t enabled = inputs.image_masks[camera] != 0;
-    std::fill_n(prefix_mask.begin() + camera * 64, 64, enabled);
+    std::fill_n(
+        prefix_mask.begin() + camera * kImageTokensPerCamera,
+        kImageTokensPerCamera,
+        enabled);
   }
   std::copy(
       inputs.language_mask.begin(),
       inputs.language_mask.end(),
-      prefix_mask.begin() + kNumCameras * 64);
+      prefix_mask.begin() + kNumCameras * kImageTokensPerCamera);
   prefix_mask.back() = 1;
+
+  // Mirrors SmolVLAPrefixModel.attention_inputs: the state token sees every
+  // valid prefix token, while image and language tokens cannot see the state.
+  constexpr size_t kStateToken = kPrefixLength - 1;
+  inputs.prefix_attention_mask.resize(kPrefixLength * kPrefixLength);
+  inputs.prefix_position_ids.resize(kPrefixLength);
+  int32_t position = -1;
+  for (size_t query = 0; query < kPrefixLength; ++query) {
+    position += prefix_mask[query];
+    inputs.prefix_position_ids[query] = position;
+    for (size_t key = 0; key < kPrefixLength; ++key) {
+      const bool visible = prefix_mask[query] && prefix_mask[key] &&
+          (key != kStateToken || query == kStateToken);
+      inputs.prefix_attention_mask[query * kPrefixLength + key] =
+          visible ? 0.0f : kPrefixPaddingMaskValue;
+    }
+  }
 
   inputs.self_attention_mask.resize(
       kActionHorizon * (kPrefixLength + kActionHorizon));
@@ -218,45 +238,45 @@ void SmolVLARunner::prepare_device_noise(PreparedInputs& inputs) {
   }
 }
 
-Error SmolVLARunner::execute_vision(const float* pixels, float* embeddings) {
-  auto pixels_tensor = from_blob(
-      const_cast<float*>(pixels), {1, 3, 512, 512}, ScalarType::Float);
-  auto result = module_->execute(kVisionMethod, EValue(*pixels_tensor));
-  if (!result.ok()) {
-    return result.error();
-  }
-  if (result->size() != 1 || !is_float_tensor((*result)[0], {1, 64, 960})) {
-    ET_LOG(Error, "vision_encoder returned an invalid output contract");
-    return Error::InvalidProgram;
-  }
-  const auto output = (*result)[0].toTensor();
-  std::memcpy(
-      embeddings,
-      output.const_data_ptr<float>(),
-      kVisionEmbeddingElements * sizeof(float));
-  return Error::Ok;
-}
-
-Error SmolVLARunner::execute_prefix(const PreparedInputs& inputs) {
-  auto image_embeddings =
-      from_blob(image_embeddings_.data(), {1, 2, 64, 960}, ScalarType::Float);
-  auto image_masks = from_blob(
-      const_cast<uint8_t*>(inputs.image_masks.data()),
-      {1, 2},
-      ScalarType::Bool);
+executorch::runtime::Result<executorch::aten::Tensor>
+SmolVLARunner::execute_embedding(const PreparedInputs& inputs) {
+  auto pixels = from_blob(
+      const_cast<float*>(inputs.pixel_values.data()),
+      {1, 2, 3, 512, 512},
+      ScalarType::Float);
   auto token_ids = from_blob(
       const_cast<int32_t*>(inputs.language_token_ids.data()),
       {1, 48},
       ScalarType::Int);
-  auto language_mask = from_blob(
-      const_cast<uint8_t*>(inputs.language_mask.data()),
-      {1, 48},
-      ScalarType::Bool);
   auto state = from_blob(
       const_cast<float*>(inputs.state.data()), {1, 32}, ScalarType::Float);
 
+  std::vector<EValue> method_inputs{*pixels, *token_ids, *state};
+  auto result = module_->execute(kEmbeddingMethod, method_inputs);
+  if (!result.ok()) {
+    return result.error();
+  }
+  if (result->size() != 1 || !is_float_tensor((*result)[0], {1, 177, 960})) {
+    ET_LOG(Error, "embedding_model returned an invalid output contract");
+    return Error::InvalidProgram;
+  }
+  return (*result)[0].toTensor();
+}
+
+Error SmolVLARunner::execute_prefix(
+    const executorch::aten::Tensor& prefix_embeddings,
+    const PreparedInputs& inputs) {
+  auto attention_mask = from_blob(
+      const_cast<float*>(inputs.prefix_attention_mask.data()),
+      {1, 177, 177},
+      ScalarType::Float);
+  auto position_ids = from_blob(
+      const_cast<int32_t*>(inputs.prefix_position_ids.data()),
+      {1, 177},
+      ScalarType::Int);
+
   std::vector<EValue> method_inputs{
-      *image_embeddings, *image_masks, *token_ids, *language_mask, *state};
+      prefix_embeddings, *attention_mask, *position_ids};
   auto result = module_->execute(kPrefixMethod, method_inputs);
   if (!result.ok()) {
     return result.error();
@@ -350,12 +370,11 @@ Error SmolVLARunner::execute(
     std::array<float, kActionElements>& actions) {
   ET_CHECK_OK_OR_RETURN_ERROR(load());
 
-  ET_CHECK_OK_OR_RETURN_ERROR(
-      execute_vision(inputs.pixel_values.data(), image_embeddings_.data()));
-  ET_CHECK_OK_OR_RETURN_ERROR(execute_vision(
-      inputs.pixel_values.data() + kImageElements,
-      image_embeddings_.data() + kVisionEmbeddingElements));
-  ET_CHECK_OK_OR_RETURN_ERROR(execute_prefix(inputs));
+  auto prefix_embeddings = execute_embedding(inputs);
+  if (!prefix_embeddings.ok()) {
+    return prefix_embeddings.error();
+  }
+  ET_CHECK_OK_OR_RETURN_ERROR(execute_prefix(*prefix_embeddings, inputs));
 
   std::copy(inputs.noise.begin(), inputs.noise.end(), actions_.begin());
   for (size_t step = 0; step < kDenoiseSteps; ++step) {

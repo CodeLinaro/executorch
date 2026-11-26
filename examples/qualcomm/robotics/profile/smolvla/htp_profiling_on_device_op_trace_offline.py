@@ -16,8 +16,8 @@ from executorch.backends.qualcomm.export_utils import (
 from executorch.backends.qualcomm.utils.utils import get_soc_to_chipset_map
 from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
     ACTION_EXPERT_GRAPH_NAME,
+    EMBEDDING_MODEL_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
-    VISION_ENCODER_GRAPH_NAME,
 )
 from executorch.examples.qualcomm.robotics.scripts.smolvla.e2e import (
     DEFAULT_MODEL_ID,
@@ -25,7 +25,7 @@ from executorch.examples.qualcomm.robotics.scripts.smolvla.e2e import (
 )
 
 _COMPONENTS = (
-    VISION_ENCODER_GRAPH_NAME,
+    EMBEDDING_MODEL_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
     ACTION_EXPERT_GRAPH_NAME,
 )
@@ -33,19 +33,8 @@ _COMPONENTS = (
 
 def _qnn_ordered_inputs(component_name: str, example_inputs: tuple) -> tuple:
     """Match QNN context input order after lowering has reordered arguments."""
-    if component_name == VISION_ENCODER_GRAPH_NAME:
+    if component_name in (EMBEDDING_MODEL_GRAPH_NAME, PREFIX_MODEL_GRAPH_NAME):
         return example_inputs
-    if component_name == PREFIX_MODEL_GRAPH_NAME:
-        image_embeddings, image_masks, language_token_ids, language_mask, state = (
-            example_inputs
-        )
-        return (
-            state,
-            image_embeddings,
-            language_token_ids,
-            image_masks,
-            language_mask,
-        )
     if component_name == ACTION_EXPERT_GRAPH_NAME:
         (
             x_t,

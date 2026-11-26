@@ -11,8 +11,8 @@ from huggingface_hub import hf_hub_download
 from transformers import AutoConfig
 
 
-# Vision encoder graph name
-VISION_ENCODER_GRAPH_NAME = "vision_encoder"
+# Embedding model graph name
+EMBEDDING_MODEL_GRAPH_NAME = "embedding_model"
 # Prefix model graph name
 PREFIX_MODEL_GRAPH_NAME = "prefix_model"
 # Action expert graph name

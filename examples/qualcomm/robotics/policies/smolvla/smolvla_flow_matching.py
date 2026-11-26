@@ -6,21 +6,23 @@
 
 
 import torch
-from torch import nn
-from torch import Tensor
-import torch.nn.functional as F
-from safetensors.torch import load_file
-from huggingface_hub import hf_hub_download
-from executorch.examples.qualcomm.robotics.policies.smolvla.vision_encoder import SmolVLMVisionEncoder
-from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import SmolVLAPrefixModel
-from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import SmolVLAActionExpert
+from executorch.examples.qualcomm.robotics.policies.smolvla.action_expert import (
+    SmolVLAActionExpert,
+)
 from executorch.examples.qualcomm.robotics.policies.smolvla.config import SmolVLAConfig
+from executorch.examples.qualcomm.robotics.policies.smolvla.prefix_decoder import (
+    SmolVLAEmbeddingModel,
+    SmolVLAPrefixModel,
+)
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
+from torch import nn
 
 
 class SmolVLAFlowMatching(nn.Module):
     def __init__(
         self,
-        vision_encoder: nn.Module,
+        embedding_model: nn.Module,
         prefix_model: nn.Module,
         action_expert: nn.Module,
         *,
@@ -29,7 +31,7 @@ class SmolVLAFlowMatching(nn.Module):
         super().__init__()
         if num_steps <= 0:
             raise ValueError(f"num_steps must be positive, got {num_steps}")
-        self.vision_encoder = vision_encoder
+        self.embedding_model = embedding_model
         self.prefix_model = prefix_model
         self.action_expert = action_expert
         self.num_steps = num_steps
@@ -38,42 +40,44 @@ class SmolVLAFlowMatching(nn.Module):
     def from_hf_policy(
         cls,
         repo_id,
-    ):  
+    ):
         # Load weight from huggingface
         state_dict = load_file(hf_hub_download(repo_id, "model.safetensors"))
-        
+
         # Get SmolVLA and VLM config
         config = SmolVLAConfig.from_hf_policy(repo_id)
         vlm_config = config.vlm_config
-        
-        # Load vision encoder from huggingface
-        vision_encoder = SmolVLMVisionEncoder.from_hf_policy(
-            vlm_config, 
+
+        prefix_config = config.create_prefix_model_args(vlm_config)
+
+        # Load vision encoder, text embedding, and state projection from huggingface
+        embedding_model = SmolVLAEmbeddingModel.from_hf_policy(
+            vlm_config,
+            prefix_config,
             policy_state_dict=state_dict,
         )
-        vision_encoder.to(torch.float32).eval()
+        embedding_model.to(torch.float32).eval()
 
         # Load prefix decoder from huggingface
         prefix_model = SmolVLAPrefixModel.from_hf_policy(
-            config.create_prefix_model_args(vlm_config),
+            prefix_config,
             policy_state_dict=state_dict,
         )
         prefix_model.to(torch.float32).eval()
-        
+
         # Load action expert weight from huggingface
         action_expert = SmolVLAActionExpert.from_hf_policy(
             config.create_action_expert_config(),
             policy_state_dict=state_dict,
         )
         action_expert.to(torch.float32).eval()
-        
+
         return cls(
-            vision_encoder=vision_encoder,
+            embedding_model=embedding_model,
             prefix_model=prefix_model,
             action_expert=action_expert,
-            num_steps=config.num_steps
+            num_steps=config.num_steps,
         )
-        
 
     def forward(
         self,
@@ -87,16 +91,13 @@ class SmolVLAFlowMatching(nn.Module):
         cross_attention_mask: torch.Tensor,
         self_position_ids: torch.Tensor,
     ) -> torch.Tensor:
-        camera_embeddings = torch.stack(
-            [self.vision_encoder(pixel_values[:, camera]) for camera in range(2)], dim=1
+        prefix_embeddings = self.embedding_model(
+            pixel_values, language_token_ids, state
         )
         prefix_caches = tuple(
             self.prefix_model(
-                camera_embeddings,
-                image_masks,
-                language_token_ids,
-                language_mask,
-                state,
+                prefix_embeddings,
+                *SmolVLAPrefixModel.attention_inputs(image_masks, language_mask),
             )
         )
         if len(prefix_caches) != 32:
@@ -122,7 +123,10 @@ class SmolVLAFlowMatching(nn.Module):
                 self_position_ids,
                 *prefix_caches,
             )
-            if not isinstance(velocity, torch.Tensor) or velocity.shape != actions.shape:
+            if (
+                not isinstance(velocity, torch.Tensor)
+                or velocity.shape != actions.shape
+            ):
                 shape = getattr(velocity, "shape", None)
                 raise ValueError(
                     f"Action Expert must return {tuple(actions.shape)}, got {shape}"

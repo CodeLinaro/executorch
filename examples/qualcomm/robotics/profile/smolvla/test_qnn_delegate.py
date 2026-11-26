@@ -55,7 +55,7 @@ class TestSmolVLAOpTrace(unittest.TestCase):
             self.fail(result["Error"])
         self.assertEqual(
             set(result["components"]),
-            {"vision_encoder", "prefix_model", "action_expert"},
+            {"embedding_model", "prefix_model", "action_expert"},
         )
         for component_name, component in result["components"].items():
             with self.subTest(component=component_name):

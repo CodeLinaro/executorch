@@ -2,8 +2,8 @@ import torch
 
 from executorch.examples.qualcomm.robotics.policies.smolvla.config import (
     ACTION_EXPERT_GRAPH_NAME,
+    EMBEDDING_MODEL_GRAPH_NAME,
     PREFIX_MODEL_GRAPH_NAME,
-    VISION_ENCODER_GRAPH_NAME,
 )
 from torch import nn
 
@@ -46,9 +46,9 @@ class VLAFlowMatchingExportableModule(nn.Module):
     def export(
         self,
     ) -> None:
-        self.exported_modules[VISION_ENCODER_GRAPH_NAME] = torch.export.export(
-            self.model.vision_encoder,
-            self.model.vision_encoder.get_example_inputs(),
+        self.exported_modules[EMBEDDING_MODEL_GRAPH_NAME] = torch.export.export(
+            self.model.embedding_model,
+            self.model.embedding_model.get_example_inputs(),
             strict=True,
         ).module()
 
