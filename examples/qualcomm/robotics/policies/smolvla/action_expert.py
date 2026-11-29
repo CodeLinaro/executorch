@@ -225,9 +225,17 @@ class SmolVLAActionExpert(nn.Module):
             config.hidden_size // 2,
             dtype=torch.float32,
         )
+        periods = (
+            config.min_period * (config.max_period / config.min_period) ** fraction
+        )
+        times = torch.tensor(
+            [1.0 - step / config.num_steps for step in range(config.num_steps)],
+            dtype=torch.float32,
+        )
+        radians = times[:, None] * (2 * math.pi / periods)
         self.register_buffer(
-            "time_embedding_periods",
-            config.min_period * (config.max_period / config.min_period) ** fraction,
+            "time_embedding_table",
+            torch.cat((torch.sin(radians), torch.cos(radians)), dim=-1),
             persistent=False,
         )
         freqs_cos, freqs_sin = precompute_freqs_cis(
@@ -277,7 +285,7 @@ class SmolVLAActionExpert(nn.Module):
         ]
         return (
             torch.zeros(1, self.config.suffix_len, self.config.max_action_dim),
-            torch.zeros(1),
+            torch.zeros(1, dtype=torch.long),
             torch.ones(
                 1,
                 self.config.suffix_len,
@@ -297,15 +305,14 @@ class SmolVLAActionExpert(nn.Module):
     def forward(
         self,
         x_t: torch.Tensor,
-        timestep: torch.Tensor,
+        step_index: torch.Tensor,
         self_attention_mask: torch.Tensor,
         cross_attention_mask: torch.Tensor,
         self_position_ids: torch.Tensor,
         *prefix_caches: torch.Tensor,
     ) -> torch.Tensor:
         action_embedding = self.action_in_proj(x_t)
-        radians = timestep[..., None] * (2 * math.pi / self.time_embedding_periods)
-        time_embedding = torch.cat((torch.sin(radians), torch.cos(radians)), dim=-1)
+        time_embedding = self.time_embedding_table[step_index]
         time_embedding = time_embedding.to(action_embedding.dtype)
         hidden_states = self.action_time_mlp_out(
             torch.nn.functional.silu(

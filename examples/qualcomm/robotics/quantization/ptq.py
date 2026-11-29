@@ -52,7 +52,7 @@ conversion:
 from __future__ import annotations
 
 import torch
-from torch import Tensor, nn
+from torch import nn, Tensor
 
 
 class PTQ:
@@ -88,9 +88,7 @@ class PTQ:
         """
 
         if not policy_inputs:
-            raise ValueError(
-                "At least one policy input Tensor is required"
-            )
+            raise ValueError("At least one policy input Tensor is required")
 
         for index, value in enumerate(policy_inputs):
             if not isinstance(value, Tensor):
@@ -99,6 +97,4 @@ class PTQ:
                     f"got {type(value)!r}"
                 )
 
-        self._prepared_policy(
-            *policy_inputs
-        )
+        self._prepared_policy(*policy_inputs)

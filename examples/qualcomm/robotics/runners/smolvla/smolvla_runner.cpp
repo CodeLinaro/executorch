@@ -347,9 +347,9 @@ Error SmolVLARunner::execute_prefix(
 
 Error SmolVLARunner::execute_expert(
     const PreparedInputs& inputs,
-    float timestep_value) {
+    int64_t step_index) {
   auto actions = from_blob(actions_.data(), {1, 50, 32}, ScalarType::Float);
-  auto timestep = from_blob(&timestep_value, {1}, ScalarType::Float);
+  auto step = from_blob(&step_index, {1}, ScalarType::Long);
   auto self_mask = from_blob(
       const_cast<uint8_t*>(inputs.self_attention_mask.data()),
       {1, 50, 227},
@@ -366,7 +366,7 @@ Error SmolVLARunner::execute_expert(
   std::vector<EValue> method_inputs;
   method_inputs.reserve(5 + 2 * kPrefixLayers);
   method_inputs.emplace_back(*actions);
-  method_inputs.emplace_back(*timestep);
+  method_inputs.emplace_back(*step);
   method_inputs.emplace_back(*self_mask);
   method_inputs.emplace_back(*cross_mask);
   method_inputs.emplace_back(*position_ids);
@@ -417,9 +417,8 @@ Error SmolVLARunner::execute(
 
   std::copy(inputs.noise.begin(), inputs.noise.end(), actions_.begin());
   for (size_t step = 0; step < kDenoiseSteps; ++step) {
-    const float timestep =
-        1.0f - static_cast<float>(step) / static_cast<float>(kDenoiseSteps);
-    ET_CHECK_OK_OR_RETURN_ERROR(execute_expert(inputs, timestep));
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        execute_expert(inputs, static_cast<int64_t>(step)));
     for (size_t i = 0; i < kActionElements; ++i) {
       actions_[i] =
           actions_[i] - velocity_[i] / static_cast<float>(kDenoiseSteps);

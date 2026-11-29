@@ -1,13 +1,16 @@
-
-
 import logging
 from typing import Optional
-from executorch.examples.qualcomm.robotics.remote_inference.codec import MessagePackTensorCodec
-from executorch.examples.qualcomm.robotics.transport.frame_socket import ConnectionConfig, FramedSocket
+
+from executorch.examples.qualcomm.robotics.remote_inference.codec import (
+    MessagePackTensorCodec,
+)
+from executorch.examples.qualcomm.robotics.transport.frame_socket import (
+    ConnectionConfig,
+    FramedSocket,
+)
 
 
 logger = logging.getLogger(__name__)
-
 
 
 class RemoteClient:
@@ -30,13 +33,9 @@ class RemoteClient:
         write_timeout_seconds: float = 120.0,
     ) -> None:
         if read_timeout_seconds <= 0:
-            raise ValueError(
-                "read_timeout_seconds must be positive"
-            )
+            raise ValueError("read_timeout_seconds must be positive")
         if write_timeout_seconds <= 0:
-            raise ValueError(
-                "write_timeout_seconds must be positive"
-            )
+            raise ValueError("write_timeout_seconds must be positive")
 
         self._connection_config = connection_config
         self._codec = codec or MessagePackTensorCodec()
@@ -51,9 +50,7 @@ class RemoteClient:
         """Establish the TCP connection if it is not connected."""
 
         if self._closed:
-            raise RuntimeError(
-                "Cannot connect a closed RemoteClient"
-            )
+            raise RuntimeError("Cannot connect a closed RemoteClient")
 
         if self._transport is not None:
             return
@@ -70,22 +67,17 @@ class RemoteClient:
     def send(self, message: object) -> None:
         """Serialize and send one message."""
 
-        
         transport = self._require_transport()
         payload = self._codec.encode(message)
         transport.send(payload)
-        print(
-            f"[client] send message type={type(message).__name__}"
-        )
+        print(f"[client] send message type={type(message).__name__}")
 
     def recv(self) -> object:
         """Receive and deserialize one message."""
 
         transport = self._require_transport()
         payload = transport.recv()
-        print(
-            f"[client] Received payload payload_bytes={len(payload)}"
-        )
+        print(f"[client] Received payload payload_bytes={len(payload)}")
         return self._codec.decode(payload)
 
     def exchange(self, message: object) -> object:
@@ -111,9 +103,7 @@ class RemoteClient:
             raise RuntimeError("RemoteClient is closed")
 
         if self._transport is None:
-            raise RuntimeError(
-                "RemoteClient is not connected"
-            )
+            raise RuntimeError("RemoteClient is not connected")
 
         return self._transport
 

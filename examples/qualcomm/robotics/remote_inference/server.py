@@ -61,9 +61,7 @@ from types import TracebackType
 from executorch.examples.qualcomm.robotics.remote_inference.codec import (
     MessagePackTensorCodec,
 )
-from executorch.examples.qualcomm.robotics.transport.frame_socket import (
-    FramedSocket,
-)
+from executorch.examples.qualcomm.robotics.transport.frame_socket import FramedSocket
 
 
 class RemoteServer:
@@ -80,37 +78,23 @@ class RemoteServer:
         listen_backlog: int = 1,
     ) -> None:
         if not host:
-            raise ValueError(
-                "host must be nonempty"
-            )
+            raise ValueError("host must be nonempty")
 
         if not 1 <= port <= 65535:
-            raise ValueError(
-                f"port must be in [1, 65535], got {port}"
-            )
+            raise ValueError(f"port must be in [1, 65535], got {port}")
 
         if read_timeout_seconds <= 0:
-            raise ValueError(
-                "read_timeout_seconds must be positive"
-            )
+            raise ValueError("read_timeout_seconds must be positive")
 
         if write_timeout_seconds <= 0:
-            raise ValueError(
-                "write_timeout_seconds must be positive"
-            )
+            raise ValueError("write_timeout_seconds must be positive")
 
         if listen_backlog <= 0:
-            raise ValueError(
-                "listen_backlog must be positive"
-            )
+            raise ValueError("listen_backlog must be positive")
 
         self._host = host
         self._port = port
-        self._codec = (
-            MessagePackTensorCodec()
-            if codec is None
-            else codec
-        )
+        self._codec = MessagePackTensorCodec() if codec is None else codec
 
         self._read_timeout_seconds = read_timeout_seconds
         self._write_timeout_seconds = write_timeout_seconds
@@ -126,10 +110,7 @@ class RemoteServer:
     def connected(self) -> bool:
         """Return whether a client connection is currently active."""
 
-        return (
-            self._transport is not None
-            and not self._closed
-        )
+        return self._transport is not None and not self._closed
 
     @property
     def client_address(
@@ -148,19 +129,13 @@ class RemoteServer:
         """
 
         if self._closed:
-            raise RuntimeError(
-                "Cannot accept a connection on a closed RemoteServer"
-            )
+            raise RuntimeError("Cannot accept a connection on a closed RemoteServer")
 
         if self._transport is not None:
-            raise RuntimeError(
-                "RemoteServer already has an active client connection"
-            )
+            raise RuntimeError("RemoteServer already has an active client connection")
 
         if self._listener is not None:
-            raise RuntimeError(
-                "RemoteServer is already waiting for a client"
-            )
+            raise RuntimeError("RemoteServer is already waiting for a client")
 
         listener = socket.socket(
             socket.AF_INET,
@@ -174,13 +149,9 @@ class RemoteServer:
                 1,
             )
 
-            listener.bind(
-                (self._host, self._port)
-            )
+            listener.bind((self._host, self._port))
 
-            listener.listen(
-                self._listen_backlog
-            )
+            listener.listen(self._listen_backlog)
 
         except Exception:
             self._close_socket(listener)
@@ -189,9 +160,7 @@ class RemoteServer:
         self._listener = listener
 
         print(
-            f"[server] Listening "
-            f"host={self._host} "
-            f"port={self._port}",
+            f"[server] Listening " f"host={self._host} " f"port={self._port}",
             flush=True,
         )
 
@@ -231,8 +200,7 @@ class RemoteServer:
         self._close_socket(listener)
 
         print(
-            f"[server] Client accepted "
-            f"client={address[0]}:{address[1]}",
+            f"[server] Client accepted " f"client={address[0]}:{address[1]}",
             flush=True,
         )
 
@@ -249,16 +217,14 @@ class RemoteServer:
         payload = transport.recv()
 
         print(
-            f"[server] Received payload "
-            f"payload_bytes={len(payload)}",
+            f"[server] Received payload " f"payload_bytes={len(payload)}",
             flush=True,
         )
 
         message = self._codec.decode(payload)
 
         print(
-            f"[server] Message decoded "
-            f"type={type(message).__name__}",
+            f"[server] Message decoded " f"type={type(message).__name__}",
             flush=True,
         )
 
@@ -343,14 +309,10 @@ class RemoteServer:
         """Return the accepted client transport."""
 
         if self._closed:
-            raise RuntimeError(
-                "RemoteServer is closed"
-            )
+            raise RuntimeError("RemoteServer is closed")
 
         if self._transport is None:
-            raise RuntimeError(
-                "RemoteServer has not accepted a client"
-            )
+            raise RuntimeError("RemoteServer has not accepted a client")
 
         return self._transport
 

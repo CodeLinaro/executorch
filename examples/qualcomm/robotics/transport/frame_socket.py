@@ -19,9 +19,9 @@ timeout
 
 """
 
-import struct
 import logging
 import socket
+import struct
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -31,7 +31,6 @@ logger = logging.getLogger(__name__)
 
 
 _FRAME_HEADER = struct.Struct(">I")
-
 
 
 @dataclass(frozen=True)
@@ -64,14 +63,10 @@ class FramedSocket:
         write_timeout_seconds: float = 120.0,
     ) -> None:
         if read_timeout_seconds <= 0:
-            raise ValueError(
-                "read_timeout_seconds must be positive"
-            )
+            raise ValueError("read_timeout_seconds must be positive")
 
         if write_timeout_seconds <= 0:
-            raise ValueError(
-                "write_timeout_seconds must be positive"
-            )
+            raise ValueError("write_timeout_seconds must be positive")
 
         self._connection = connection
         self.read_timeout_seconds = read_timeout_seconds
@@ -88,10 +83,7 @@ class FramedSocket:
     ) -> "FramedSocket":
         """Connect to a remote endpoint with bounded retries."""
 
-        deadline = (
-            time.monotonic()
-            + connection_config.retry_timeout_seconds
-        )
+        deadline = time.monotonic() + connection_config.retry_timeout_seconds
         last_error: Optional[OSError] = None
 
         while True:
@@ -106,9 +98,7 @@ class FramedSocket:
                 )
 
                 if last_error is not None:
-                    raise ConnectionError(
-                        f"{message}: {last_error}"
-                    ) from last_error
+                    raise ConnectionError(f"{message}: {last_error}") from last_error
 
                 raise ConnectionError(message)
 
@@ -146,7 +136,7 @@ class FramedSocket:
                         remaining,
                     )
                 )
-    
+
     def send(self, payload: bytes) -> None:
         """Send one complete framed byte payload."""
 
@@ -155,9 +145,7 @@ class FramedSocket:
         payload_size = len(payload)
         self._connection.settimeout(self.write_timeout_seconds)
 
-        self._connection.sendall(
-            _FRAME_HEADER.pack(payload_size) + payload
-        )
+        self._connection.sendall(_FRAME_HEADER.pack(payload_size) + payload)
 
     def recv(self) -> bytes:
         """Receive one complete framed byte payload."""
@@ -168,7 +156,6 @@ class FramedSocket:
         header = self._recv_exact(_FRAME_HEADER.size)
         (payload_size,) = _FRAME_HEADER.unpack(header)
 
-
         return self._recv_exact(payload_size)
 
     def _recv_exact(self, size: int) -> bytes:
@@ -176,7 +163,7 @@ class FramedSocket:
         remaining = size
 
         while remaining > 0:
-            
+
             chunk = self._connection.recv(remaining)
             chunks.append(chunk)
             remaining -= len(chunk)
@@ -204,4 +191,3 @@ class FramedSocket:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self.close()
-

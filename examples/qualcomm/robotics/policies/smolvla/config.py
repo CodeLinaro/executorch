@@ -126,6 +126,7 @@ class SmolVLAExpertConfig:
     self_attn_every_n_layers: int
     min_period: float
     max_period: float
+    num_steps: int
     enable_masked_softmax: bool
 
     def is_self_attention_layer(self, layer_idx: int) -> bool:
@@ -167,5 +168,6 @@ class SmolVLAExpertConfig:
             self_attn_every_n_layers=policy_config["self_attn_every_n_layers"],
             min_period=policy_config["min_period"],
             max_period=policy_config["max_period"],
+            num_steps=policy_config["num_steps"],
             enable_masked_softmax=True,
         )

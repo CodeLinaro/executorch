@@ -109,15 +109,15 @@ class SmolVLAFlowMatching(nn.Module):
 
         actions = noise
         for step in range(self.num_steps):
-            timestep = torch.full(
+            step_index = torch.full(
                 (actions.shape[0],),
-                1.0 - step / self.num_steps,
-                dtype=torch.float32,
+                step,
+                dtype=torch.long,
                 device=actions.device,
             )
             velocity = self.action_expert(
                 actions,
-                timestep,
+                step_index,
                 self_attention_mask,
                 cross_attention_mask,
                 self_position_ids,

@@ -9,10 +9,11 @@ MessagePack bytes --> serialization
 
 """
 
-import msgpack
-import torch
 import logging
+
+import msgpack
 import numpy as np
+import torch
 
 logger = logging.getLogger(__name__)
 
@@ -76,9 +77,9 @@ class MessagePackTensorCodec:
         payload: dict[str, object],
     ) -> torch.Tensor | np.ndarray:
         if payload.get("__nd__"):
-            array = np.frombuffer(payload["data"], dtype=np.dtype(payload["dtype"])).reshape(
-                payload["shape"]
-            )
+            array = np.frombuffer(
+                payload["data"], dtype=np.dtype(payload["dtype"])
+            ).reshape(payload["shape"])
             if payload["torch"]:
                 return torch.from_numpy(array.copy())
             return array.copy()

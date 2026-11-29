@@ -80,7 +80,7 @@ class SmolVLARunner final {
       const PreparedInputs& inputs);
   executorch::runtime::Error execute_expert(
       const PreparedInputs& inputs,
-      float timestep);
+      int64_t step_index);
 
   std::string model_path_;
   std::string tokenizer_path_;

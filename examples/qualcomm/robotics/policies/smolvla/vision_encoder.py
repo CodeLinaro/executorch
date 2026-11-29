@@ -77,22 +77,22 @@ class SmolVLMVisionEncoder(SmolVLMPreTrainedModel):
             strict=True,
             extra_custom_kwargs={"config": config.vision_config},
         )
-    
+
     @classmethod
-    def from_hf_policy(cls, config: SmolVLMConfig, policy_state_dict: Mapping[str, torch.Tensor]):
+    def from_hf_policy(
+        cls, config: SmolVLMConfig, policy_state_dict: Mapping[str, torch.Tensor]
+    ):
         model = cls(config)
-        
+
         # Load vision encoder weight from huggingface
         vision_policy_prefix = "model.vlm_with_expert.vlm.model."
-        vision_encoder_weight_from_hf =  {
+        vision_encoder_weight_from_hf = {
             key.removeprefix(vision_policy_prefix): value
             for key, value in policy_state_dict.items()
             if key.startswith(vision_policy_prefix + "vision_model.")
             or key.startswith(vision_policy_prefix + "connector.")
         }
-        model.load_state_dict(
-            vision_encoder_weight_from_hf
-        )
+        model.load_state_dict(vision_encoder_weight_from_hf)
         return model
 
     def get_example_inputs(self):
@@ -108,7 +108,8 @@ class SmolVLMVisionEncoder(SmolVLMPreTrainedModel):
     ):
         pixel_values = pixel_values[None, ...]
         batch_size, num_images, _, _, _ = pixel_values.shape
-        pixel_values = pixel_values.view(batch_size * num_images, *pixel_values.shape[2:])
+        pixel_values = pixel_values.view(
+            batch_size * num_images, *pixel_values.shape[2:]
+        )
         image_hidden_states = self.vision_model(pixel_values=pixel_values)
         return self.connector(image_hidden_states.last_hidden_state)
-

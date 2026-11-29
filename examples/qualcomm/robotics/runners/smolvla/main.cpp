@@ -229,8 +229,7 @@ bool send_response(
       send_u32(socket, static_cast<uint32_t>(error)) &&
       send_u32(socket, timing.embedding_us) &&
       send_u32(socket, timing.prefix_us) &&
-      send_u32(socket, timing.expert_us) &&
-      send_u32(socket, timing.total_us) &&
+      send_u32(socket, timing.expert_us) && send_u32(socket, timing.total_us) &&
       (error != executorch::runtime::Error::Ok ||
        send_all(socket, actions.data(), actions.size() * sizeof(float)));
 }

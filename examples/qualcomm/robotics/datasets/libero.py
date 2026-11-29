@@ -1,4 +1,3 @@
-
 TYPES = {
     "spatial": "libero_spatial",
     "object": "libero_object",
