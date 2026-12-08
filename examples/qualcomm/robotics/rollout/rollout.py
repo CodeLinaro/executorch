@@ -87,6 +87,8 @@ import numpy as np
 import torch
 
 from executorch.examples.qualcomm.robotics.rollout.action_queue import ActionQueue
+from gymnasium.vector import SyncVectorEnv
+from gymnasium.vector.utils import concatenate, create_empty_array
 
 from lerobot.envs.utils import preprocess_observation
 from lerobot.utils.io_utils import write_video
@@ -111,6 +113,11 @@ PredictActionChunk = Callable[
     [Mapping[str, Tensor]],
     object,
 ]
+
+
+# Called after each episode prediction with (plan number, step index, round-trip
+# seconds), e.g. to print demo progress.
+OnPlan = Callable[[int, int, float], None]
 
 
 @dataclass(frozen=True)
@@ -177,6 +184,8 @@ class SimulationRollout:
         task_override: str | None = None,
         video_path: Path | None = None,
         video_fps: int = 30,
+        video_tail_seconds: float = 0.0,
+        on_plan: OnPlan | None = None,
     ) -> None:
         """Initialize one simulation rollout.
 
@@ -232,6 +241,14 @@ class SimulationRollout:
 
             video_fps:
                 Frame rate used when writing the MP4.
+
+            video_tail_seconds:
+                Seconds the policy keeps acting after a successful episode, recorded
+                only in the MP4. Success, steps, and plans are fixed at success.
+                Requires a single-environment SyncVectorEnv.
+
+            on_plan:
+                Optional progress callback invoked after each episode prediction.
         """
 
         if action_dimension <= 0:
@@ -242,6 +259,16 @@ class SimulationRollout:
 
         if video_fps <= 0:
             raise ValueError("video_fps must be positive")
+
+        if video_tail_seconds < 0:
+            raise ValueError("video_tail_seconds must be nonnegative")
+
+        if video_tail_seconds > 0 and not (
+            isinstance(env, SyncVectorEnv) and env.num_envs == 1
+        ):
+            raise TypeError(
+                "video_tail_seconds requires a single-environment SyncVectorEnv"
+            )
 
         if not callable(prepare_policy_inputs):
             raise TypeError("prepare_policy_inputs must be callable")
@@ -268,6 +295,8 @@ class SimulationRollout:
 
         self._video_path = video_path
         self._video_fps = video_fps
+        self._video_tail_seconds = video_tail_seconds
+        self._on_plan = on_plan
 
         self._actions = ActionQueue()
 
@@ -278,19 +307,15 @@ class SimulationRollout:
     ) -> EpisodeResult:
         """Run one synchronous simulation episode."""
 
-        print(
+        logger.info(
             f"[rollout] Starting simulation episode "
             f"seed={seed} "
-            f"max_steps={self._max_steps}",
-            flush=True,
+            f"max_steps={self._max_steps}"
         )
 
         self._reset_local_state()
 
-        print(
-            f"[rollout] Resetting environment " f"seed={seed}",
-            flush=True,
-        )
+        logger.info(f"[rollout] Resetting environment " f"seed={seed}")
 
         raw_observation, _ = self._env.reset(seed=seed)
 
@@ -298,17 +323,13 @@ class SimulationRollout:
         task = self._task_override or environment_task
 
         if self._task_override is not None:
-            print(
+            logger.info(
                 f"[rollout] Replacing environment task instruction "
                 f"environment_task={environment_task!r} "
-                f"custom_task={task!r}",
-                flush=True,
+                f"custom_task={task!r}"
             )
 
-        print(
-            f"[rollout] Environment reset completed " f"task={task!r}",
-            flush=True,
-        )
+        logger.info(f"[rollout] Environment reset completed " f"task={task!r}")
 
         frames: list[np.ndarray] = []
         prediction_latencies: list[float] = []
@@ -327,11 +348,10 @@ class SimulationRollout:
                 frames.append(self._render_frame())
 
             if self._actions.empty:
-                print(
+                logger.info(
                     f"[rollout] Action queue empty "
                     f"plan={num_plans + 1} "
-                    f"step={step_index}",
-                    flush=True,
+                    f"step={step_index}"
                 )
 
                 prepared_inputs = self._prepare_request(
@@ -339,12 +359,11 @@ class SimulationRollout:
                     task=task,
                 )
 
-                print(
+                logger.info(
                     f"[rollout] Predicting action chunk "
                     f"plan={num_plans + 1} "
                     f"input_count="
-                    f"{len(prepared_inputs)}",
-                    flush=True,
+                    f"{len(prepared_inputs)}"
                 )
 
                 (
@@ -358,14 +377,15 @@ class SimulationRollout:
 
                 num_plans += 1
 
-                print(
+                logger.info(
                     f"[rollout] Action chunk received "
                     f"plan={num_plans} "
                     f"shape={tuple(action_chunk.shape)} "
                     f"prediction_ms="
-                    f"{prediction_latency * 1000.0:.3f}",
-                    flush=True,
+                    f"{prediction_latency * 1000.0:.3f}"
                 )
+                if self._on_plan is not None:
+                    self._on_plan(num_plans, step_index, prediction_latency)
 
             model_action = self._actions.pop()
 
@@ -387,16 +407,13 @@ class SimulationRollout:
             truncated = bool(np.all(raw_truncated))
 
             if terminated or truncated:
-                print(
+                logger.info(
                     f"[rollout] Episode stopped by environment "
                     f"step={steps} "
                     f"success={success} "
                     f"terminated={terminated} "
-                    f"truncated={truncated}",
-                    flush=True,
+                    f"truncated={truncated}"
                 )
-
-                self._actions.clear()
                 break
 
         elapsed_seconds = time.perf_counter() - started_at
@@ -406,14 +423,19 @@ class SimulationRollout:
         )
 
         if reached_max_steps:
-            print(
-                f"[rollout] Episode reached max steps " f"steps={steps}",
-                flush=True,
-            )
+            logger.info(f"[rollout] Episode reached max steps " f"steps={steps}")
+
+        if self._video_path is not None:
+            if success:
+                self._record_video_tail(raw_observation, task, frames)
+            # Frames are rendered before each step, so the state after the last
+            # step still has to be captured.
+            frames.append(self._render_frame())
+        self._actions.clear()
 
         video_path = self._write_video(frames)
 
-        print(
+        logger.info(
             f"[rollout] Episode completed "
             f"success={success} "
             f"steps={steps} "
@@ -424,8 +446,7 @@ class SimulationRollout:
             f"{reached_max_steps} "
             f"elapsed_seconds="
             f"{elapsed_seconds:.3f} "
-            f"video={video_path}",
-            flush=True,
+            f"video={video_path}"
         )
 
         return EpisodeResult(
@@ -445,10 +466,7 @@ class SimulationRollout:
     def _reset_local_state(self) -> None:
         """Reset rollout state before a new episode."""
 
-        print(
-            "[rollout] Resetting local state",
-            flush=True,
-        )
+        logger.info("[rollout] Resetting local state")
 
         self._actions.clear()
 
@@ -497,6 +515,40 @@ class SimulationRollout:
             )
 
         return task
+
+    def _record_video_tail(
+        self,
+        raw_observation: object,
+        task: str,
+        frames: list[np.ndarray],
+    ) -> None:
+        """Keep acting after success so the video shows the motion finish.
+
+        The vector env would autoreset on its next step, so this steps the wrapped
+        environment directly and batches its observation the way SyncVectorEnv does.
+        """
+
+        tail_steps = round(self._video_tail_seconds * self._video_fps)
+        if tail_steps == 0:
+            return
+        logger.info(f"[rollout] Recording video tail steps={tail_steps}")
+        environment = self._env.envs[0]
+        space = self._env.single_observation_space
+        for _ in range(tail_steps):
+            frames.append(self._render_frame())
+            if self._actions.empty:
+                action_chunk, _ = self._request_action_chunk(
+                    self._prepare_request(raw_observation=raw_observation, task=task)
+                )
+                self._actions.replace(action_chunk)
+            environment_action = self._prepare_action(self._actions.pop())
+            observation, _, _, _, info = environment.step(environment_action[0])
+            raw_observation = concatenate(
+                space, [observation], create_empty_array(space, n=1)
+            )
+            # LIBERO reports the robosuite horizon as info["done"]; stepping past it raises.
+            if info.get("done", False):
+                break
 
     def _prepare_request(
         self,
@@ -755,12 +807,11 @@ class SimulationRollout:
             exist_ok=True,
         )
 
-        print(
+        logger.info(
             f"[rollout] Writing episode video "
             f"path={self._video_path} "
             f"frames={len(frames)} "
-            f"fps={self._video_fps}",
-            flush=True,
+            f"fps={self._video_fps}"
         )
 
         write_video(
@@ -769,10 +820,7 @@ class SimulationRollout:
             fps=self._video_fps,
         )
 
-        print(
-            f"[rollout] Episode video written " f"path={self._video_path}",
-            flush=True,
-        )
+        logger.info(f"[rollout] Episode video written " f"path={self._video_path}")
 
         return self._video_path
 

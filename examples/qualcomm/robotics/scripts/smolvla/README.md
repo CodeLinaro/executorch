@@ -221,6 +221,7 @@ e2e.py --compile-profile-components --profile-level 3 ...
 | `--fixed-noise` | Reuse the first device-generated noise for each replan |
 | `--noise-seed` | Device-noise RNG seed |
 | `--idle-timeout-seconds` | Device runner fallback timeout after inactivity |
+| `--rollout-video-tail-seconds` | After a successful episode, keep the policy acting for this many seconds in the video only |
 
 Completed rollout records, including success, replan count, mean prediction time,
 and video path, are written to `rollout_summary.yaml` under

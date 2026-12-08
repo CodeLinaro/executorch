@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import os
 import shlex
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,17 @@ DEFAULT_SERVER_PORT = 5555
 DEFAULT_CALIBRATION_CONFIG = (
     Path(__file__).resolve().parents[2] / "datasets" / "examples" / "libero.yaml"
 )
+
+RULE_WIDTH = 72
+DEVICE_TIMING_LABELS = {
+    "embedding_ms": "Embedding model (vision + language + state)",
+    "prefix_ms": "Prefix decoder",
+    "expert_ms": "Action expert (10 denoise steps)",
+}
+
+
+def _colored(text: str, color_code: str) -> str:
+    return f"\033[{color_code}m{text}\033[0m" if sys.stdout.isatty() else text
 
 
 OBSERVATION_RENAME_MAP = {
@@ -191,6 +203,17 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--rollout-video-tail-seconds",
+        type=float,
+        default=0.0,
+        help=(
+            "Keep the policy acting for this many seconds after a successful episode, "
+            "recorded only in the rollout video; success and replan counts are fixed "
+            "at success."
+        ),
+    )
+
+    parser.add_argument(
         "--rollout-output-directory",
         type=Path,
         default=Path("outputs"),
@@ -230,6 +253,7 @@ def _validate_args(
             ("--rollout-task-id", args.rollout_task_id, False),
             ("--rollout-max-steps", args.rollout_max_steps, True),
             ("--rollout-video-fps", args.rollout_video_fps, True),
+            ("--rollout-video-tail-seconds", args.rollout_video_tail_seconds, False),
             ("--connect-timeout-seconds", args.connect_timeout_seconds, True),
             (
                 "--connect-retry-interval-seconds",
@@ -489,6 +513,7 @@ def _run_rollout_cases(
             policy_preprocessor=policy_preprocessor,
             policy_postprocessor=policy_postprocessor,
             name=f"{name}_{index:02d}",
+            rollout_number=index,
         )
         _record_rollout(
             records,
@@ -548,6 +573,7 @@ def _run_interactive_rollouts(
                 policy_preprocessor=policy_preprocessor,
                 policy_postprocessor=policy_postprocessor,
                 name=f"{name}_{case_index:02d}",
+                rollout_number=case_index,
             )
         except ValueError as error:
             print(f"[live] Invalid rollout case: {error}", flush=True)
@@ -571,6 +597,7 @@ def run_rollout_worker(
     policy_preprocessor: Any,
     policy_postprocessor: Any,
     name: str = "rollout",
+    rollout_number: int = 1,
 ) -> tuple[EpisodeResult, list[dict[str, float]]]:
     """Run one remote closed-loop rollout."""
     env_cfg = LiberoEnv(
@@ -598,12 +625,7 @@ def run_rollout_worker(
     if len(task_descriptions) != 1 or not isinstance(task_descriptions[0], str):
         raise ValueError("Expected one LIBERO task description")
     instruction = args.custom_text_prompt or task_descriptions[0]
-    if args.custom_text_prompt is not None:
-        print(
-            "[rollout-worker] Custom text prompt enabled; inspect the rollout "
-            "video manually and set --rollout-max-steps high enough.",
-            flush=True,
-        )
+    _print_rollout_header(args, rollout_number, task_descriptions[0])
 
     # The first request of each episode tells the device runner to start a new
     # noise chain. QNN rollouts reply with actions plus device compute timing;
@@ -614,13 +636,26 @@ def run_rollout_worker(
     def predict_action_chunk(inputs: Mapping[str, Tensor]) -> object:
         nonlocal new_episode
         response = client.exchange(
-            {"instruction": instruction, "inputs": dict(inputs), "new_episode": new_episode}
+            {
+                "instruction": instruction,
+                "inputs": dict(inputs),
+                "new_episode": new_episode,
+            }
         )
         new_episode = False
         if isinstance(response, dict):
             device_timings_ms.append(response["device_timing_ms"])
             return response["actions"]
         return response
+
+    def print_plan(plan: int, step: int, round_trip_seconds: float) -> None:
+        line = (
+            f"   Replan {plan:>2} · step {step:>3} · "
+            f"round trip {round_trip_seconds * 1000.0:.0f} ms"
+        )
+        if len(device_timings_ms) == plan:
+            line += f" · device {device_timings_ms[-1]['total_ms']:.0f} ms"
+        print(line, flush=True)
 
     rollout = SimulationRollout(
         env=env,
@@ -634,10 +669,13 @@ def run_rollout_worker(
         max_steps=args.rollout_max_steps,
         video_path=video_path,
         video_fps=args.rollout_video_fps,
+        video_tail_seconds=args.rollout_video_tail_seconds,
         task_override=args.custom_text_prompt,
+        on_plan=print_plan,
     )
     result = rollout.run(seed=args.rollout_episode_seed)
-    return result, device_timings_ms
+    # Predictions made while recording the video tail come after the episode's plans.
+    return result, device_timings_ms[: result.num_plans]
 
 
 def _record_rollout(
@@ -664,7 +702,59 @@ def _record_rollout(
             for name in device_timings_ms[0]
         }
     records.append(record)
-    print(f"[eval-site] Rollout summary {record}", flush=True)
+    _print_rollout_summary(record, result)
+
+
+def _print_rollout_header(
+    args: argparse.Namespace, rollout_number: int, benchmark_task: str
+) -> None:
+    rule = "═" * RULE_WIDTH
+    lines = [
+        "",
+        rule,
+        f" ▶ Rollout {rollout_number} │ {args.rollout_benchmark} task {args.rollout_task_id}",
+    ]
+    if args.custom_text_prompt is None:
+        lines.append(f"   Instruction:    {benchmark_task}")
+    else:
+        lines += [
+            f"   Custom prompt:  {args.custom_text_prompt}",
+            f"   Benchmark task: {benchmark_task}  (success still checks this task)",
+        ]
+    lines += [
+        f"   Env seed {args.rollout_episode_seed} · max {args.rollout_max_steps} steps"
+        f" · video tail {args.rollout_video_tail_seconds:g} s",
+        rule,
+    ]
+    print("\n".join(lines), flush=True)
+
+
+def _print_rollout_summary(record: dict[str, object], result: EpisodeResult) -> None:
+    if result.success:
+        outcome = _colored("SUCCESS", "1;32")
+    elif result.reached_max_steps:
+        outcome = _colored("FAILED", "1;31") + "  (max steps reached)"
+    else:
+        outcome = _colored("FAILED", "1;31")
+    lines = [
+        "┌─ Rollout summary " + "─" * (RULE_WIDTH - 18),
+        f"│ • Result:          {outcome}",
+        f"│ • Steps:           {result.steps}   (replans: {result.num_plans})",
+        f"│ • Round trip:      {record['mean_prediction_seconds'] * 1000.0:.0f} ms / replan"
+        "   (eval site ⇄ policy)",
+    ]
+    device_ms = record.get("mean_device_ms")
+    if device_ms is not None:
+        lines.append(f"│ • Device compute:  {device_ms['total_ms']:.1f} ms / replan")
+        lines += [
+            f"│     - {label:<46}{device_ms[name]:>6.1f} ms"
+            for name, label in DEVICE_TIMING_LABELS.items()
+        ]
+    lines += [
+        f"│ • Video:           {record['video_path']}",
+        "└" + "─" * (RULE_WIDTH - 1),
+    ]
+    print("\n".join(lines), flush=True)
 
 
 def _write_rollout_summary(path: Path, records: list[dict[str, object]]) -> None:
